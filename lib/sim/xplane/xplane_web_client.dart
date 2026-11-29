@@ -44,6 +44,22 @@ abstract class XPlaneTransport {
   /// when the connection drops.
   Stream<Map<int, dynamic>> get updates;
 
+  /// Reads one dataref value by session id (REST). Null on 404 — the id
+  /// died (sim restart); other errors throw.
+  Future<num?> readValue(int id);
+
+  /// Writes one dataref value (REST PATCH). Throws on refusal:
+  /// read-only dataref, unknown id, type mismatch.
+  Future<void> writeValue(int id, num value);
+
+  /// Activates a command by session id for [durationSeconds] (0 =
+  /// press+release). Only valid on v2+ servers — throws
+  /// UnsupportedError-style message otherwise.
+  Future<void> activateCommand(int id, {double durationSeconds = 0});
+
+  /// Resolves command NAMES to session ids; unknown names omitted.
+  Future<Map<String, int>> resolveCommands(Set<String> names);
+
   /// Closes the transport (socket + pending state).
   Future<void> dispose();
 }
@@ -245,6 +261,87 @@ class XPlaneWebClient implements XPlaneTransport {
   }
 
   @override
+  Future<num?> readValue(int id) async {
+    try {
+      final res = await _dio.get<dynamic>('$_base/datarefs/$id/value');
+      final data = res.data is Map ? (res.data as Map)['data'] : res.data;
+      if (data is num) return data;
+      if (data is List && data.isNotEmpty && data.first is num) {
+        return data.first as num;
+      }
+      return null;
+    } on DioException catch (e) {
+      if (e.response?.statusCode == 404) return null;
+      rethrow;
+    }
+  }
+
+  @override
+  Future<void> writeValue(int id, num value) async {
+    try {
+      await _dio.patch(
+        '$_base/datarefs/$id/value',
+        data: {'data': value},
+      );
+    } on DioException catch (e) {
+      final code = e.response?.statusCode;
+      if (code == 403) {
+        throw Exception('dataref is read-only');
+      }
+      if (code == 404) {
+        throw Exception('dataref id no longer exists (sim restarted?)');
+      }
+      rethrow;
+    }
+  }
+
+  @override
+  Future<void> activateCommand(int id, {double durationSeconds = 0}) async {
+    if (negotiatedVersion == 'v1') {
+      throw Exception(
+        'command activation needs the v2+ API (X-Plane 12.1.4+)',
+      );
+    }
+    try {
+      await _dio.post(
+        'http://127.0.0.1:$port/api/$negotiatedVersion/command/$id/activate',
+        data: {'duration': durationSeconds},
+      );
+    } on DioException catch (e) {
+      final code = e.response?.statusCode;
+      if (code == 404) {
+        throw Exception('command id no longer exists (sim restarted?)');
+      }
+      rethrow;
+    }
+  }
+
+  @override
+  Future<Map<String, int>> resolveCommands(Set<String> names) async {
+    final out = <String, int>{};
+    for (final name in names) {
+      try {
+        final res = await _dio.get<Map<String, dynamic>>(
+          'http://127.0.0.1:$port/api/$negotiatedVersion/commands',
+          queryParameters: {'filter[name]': name, 'fields': 'id,name'},
+        );
+        final list = res.data?['data'];
+        if (list is! List || list.isEmpty) continue;
+        for (final row in list) {
+          if (row is Map<String, dynamic> && row['name'] == name) {
+            final id = row['id'];
+            if (id is int) out[name] = id;
+            break;
+          }
+        }
+      } on DioException catch (e) {
+        if (e.response?.statusCode != 404) rethrow;
+      }
+    }
+    return out;
+  }
+
+  @override
   Future<void> dispose() async {
     _socket = null;
     _sink = null;
@@ -265,19 +362,30 @@ class FakeXPlaneTransport implements XPlaneTransport {
     this.version = '12.4.0',
     this.known = const {},
     this.apiVersion = 'v3',
-  });
+    this.knownCommands = const {},
+    Map<int, num>? storedValues,
+    this.readOnlyIds = const {},
+    this.commandActivationShouldFail = false,
+  }) : _stored = storedValues ?? {};
 
   String version;
   Map<String, int> known;
+  Map<String, int> knownCommands;
   final String apiVersion;
+  final Map<int, num> _stored;
+  final Set<int> readOnlyIds;
+  final bool commandActivationShouldFail;
   final List<int> subscribed = [];
+  final List<({int id, num value})> writes = [];
+  final List<({int id, double duration})> commands = [];
   final _updates = StreamController<Map<int, dynamic>>.broadcast();
 
   void emit(Map<int, dynamic> batch) => _updates.add(batch);
 
   /// Simulates the sim exiting: closes the update stream with an error,
   /// exactly like the real client's socket onDone path.
-  void dropConnection() => _updates.addError(Exception('simulator connection lost'));
+  void dropConnection() =>
+      _updates.addError(Exception('simulator connection lost'));
 
   @override
   Future<String> probe() async => version;
@@ -298,6 +406,41 @@ class FakeXPlaneTransport implements XPlaneTransport {
   Future<void> subscribe(Iterable<int> ids) async {
     subscribed.addAll(ids);
   }
+
+  @override
+  Future<num?> readValue(int id) async => _stored[id];
+
+  @override
+  Future<void> writeValue(int id, num value) async {
+    if (readOnlyIds.contains(id)) {
+      throw Exception('dataref is read-only');
+    }
+    if (!known.containsValue(id)) {
+      throw Exception('dataref id no longer exists (sim restarted?)');
+    }
+    _stored[id] = value;
+    writes.add((id: id, value: value));
+    // The sim would push the change back — mirror it so subscribers see it.
+    emit({id: value});
+  }
+
+  @override
+  Future<void> activateCommand(int id, {double durationSeconds = 0}) async {
+    if (apiVersion == 'v1') {
+      throw Exception(
+          'command activation needs the v2+ API (X-Plane 12.1.4+)');
+    }
+    if (commandActivationShouldFail) {
+      throw Exception('command id no longer exists (sim restarted?)');
+    }
+    commands.add((id: id, duration: durationSeconds));
+  }
+
+  @override
+  Future<Map<String, int>> resolveCommands(Set<String> names) async => {
+        for (final e in knownCommands.entries)
+          if (names.contains(e.key)) e.key: e.value,
+      };
 
   @override
   Stream<Map<int, dynamic>> get updates => _updates.stream;

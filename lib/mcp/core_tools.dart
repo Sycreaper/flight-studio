@@ -4,10 +4,8 @@ import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:sqlite3/sqlite3.dart';
 
-import '../core/units/conversions.dart';
 import '../data/navdata/airport_details.dart';
 import '../data/weather/weather_service.dart';
-import '../sim/xplane/xplane_api_versions.dart';
 import 'audit_log.dart';
 
 /// FlightStudio safety ladder — how much of the app an AI tool may touch.
@@ -155,6 +153,48 @@ class CoreToolServer {
           },
           level: SafetyLevel.publicData,
           execute: _getSimState,
+        ),
+        CoreTool(
+          name: 'sim_read',
+          description: 'Read one or more X-Plane datarefs by name (up to 32 '
+              'per call), e.g. sim/flightmodel/position/psi. Values come '
+              'from the app\'s live telemetry Bridge; names not in the '
+              'live manifest are resolved and read on demand. Use for '
+              'anything beyond get_sim_state\'s fixed summary '
+              '(读取数据/参数).',
+          schema: const {
+            'type': 'object',
+            'properties': {
+              'datarefs': {
+                'type': 'array',
+                'items': {'type': 'string'},
+                'description': 'Fully qualified dataref names',
+              },
+            },
+            'required': ['datarefs'],
+          },
+          level: SafetyLevel.publicData,
+          execute: _simRead,
+        ),
+        CoreTool(
+          name: 'sim_write',
+          description: 'Write one numeric X-Plane dataref (radios, '
+              'autopilot windows). Allowlist-limited; the value is read '
+              'back to confirm. The user must approve the permission card '
+              '(写入数据/设置频率/自动驾驶).',
+          schema: const {
+            'type': 'object',
+            'properties': {
+              'dataref': {
+                'type': 'string',
+                'description': 'Fully qualified dataref name',
+              },
+              'value': {'type': 'number'},
+            },
+            'required': ['dataref', 'value'],
+          },
+          level: SafetyLevel.confirmedWrite,
+          execute: _simWrite,
         ),
       ];
 
@@ -321,205 +361,146 @@ class CoreToolServer {
   }
 
   // ── get_sim_state ─────────────────────────────────────────────────────────
-  // Reads X-Plane's local Web API over REST on demand (probe → name→id
-  // resolve, cached per process → value reads). The MCP server is its own
-  // process, so it talks to the sim directly rather than through the app's
-  // SimConnectionService. Port comes from FLIGHTSTUDIO_XPLANE_PORT
-  // (default 8086).
+  // Served by the app's FlightStudio Bridge over authenticated local IPC
+  // (FLIGHTSTUDIO_BRIDGE_PORT/TOKEN env, threaded through the gateway).
+  // The Bridge owns the ONE telemetry store — this tool no longer keeps
+  // its own Web API client, version negotiation or dataref-id cache.
 
-  /// Session-scoped dataref ids resolved from names (stable within one
-  /// X-Plane run; cleared when a read hits an invalid id — the sim
-  /// restarted). INSTANCE-scoped (the server is one process, but tests
-  /// construct multiple servers; a static would leak across them).
-  Map<String, int>? _simStateIds;
+  static Dio? _bridgeDio;
 
-  /// API version negotiated for the sim (null = re-probe next call).
-  String? _simApiVersion;
-
-  static const _simStateNames = <String, String>{
-    'lat': 'sim/flightmodel/position/latitude',
-    'lon': 'sim/flightmodel/position/longitude',
-    'elevM': 'sim/flightmodel/position/elevation',
-    'aglFt': 'sim/cockpit2/gauges/indicators/radio_altimeter_height_ft_pilot',
-    'gsMs': 'sim/flightmodel/position/groundspeed',
-    'iasKt': 'sim/flightmodel/position/indicated_airspeed',
-    'tasMs': 'sim/flightmodel/position/true_airspeed',
-    'vsFpm': 'sim/flightmodel/position/vh_ind_fpm',
-    'hdgTrue': 'sim/flightmodel/position/psi',
-    'hdgMag': 'sim/cockpit2/gauges/indicators/heading_AHARS_deg_mag_pilot',
-    'pitch': 'sim/flightmodel/position/theta',
-    'roll': 'sim/flightmodel/position/phi',
-    'apServos': 'sim/cockpit2/autopilot/servos_on',
-    'apAltFt': 'sim/cockpit2/autopilot/altitude_dial_ft',
-    'apHdg': 'sim/cockpit2/autopilot/heading_dial_deg',
-    'apSpdKt': 'sim/cockpit2/autopilot/airspeed_dial_kias',
-  };
-
-  static Dio? _simDio;
-
-  static Dio get _simRest => _simDio ??= Dio()
+  static Dio get _bridgeRest => _bridgeDio ??= Dio()
     ..options.connectTimeout = const Duration(seconds: 3)
     ..options.receiveTimeout = const Duration(seconds: 4);
 
-  static int get _simPort =>
-      int.tryParse(Platform.environment['FLIGHTSTUDIO_XPLANE_PORT'] ?? '') ??
-      8086;
-
-  /// Probes and negotiates the API version (capabilities → v1 fallback),
-  /// caching it for the server's lifetime. Distinct failure texts so the
-  /// model can tell the user WHAT is wrong. Returns the REST base
-  /// (`http://127.0.0.1:{port}/api/{version}`) or null with [reason]
-  /// holding the human-readable failure.
-  Future<(String?, String?)> _probeSimApi(String host) async {
-    Map<String, dynamic>? capabilities;
-    try {
-      final res = await _simRest.get<Map<String, dynamic>>(
-        '$host/api/capabilities',
+  /// Shared Bridge-IPC plumbing: base URL + token or a user-facing
+  /// reason string when the app-side Bridge is not reachable.
+  (String?, String, String?) _bridgeEndpoint() {
+    final port = Platform.environment['FLIGHTSTUDIO_BRIDGE_PORT']?.trim();
+    final token = Platform.environment['FLIGHTSTUDIO_BRIDGE_TOKEN']?.trim();
+    if (port == null || port.isEmpty || token == null || token.isEmpty) {
+      return (
+        null,
+        'Simulator access is unavailable: the FlightStudio app is not '
+        'running (it hosts the telemetry Bridge). Start the Flight Studio '
+        'desktop app and connect the simulator there.',
+        null,
       );
-      capabilities = res.data;
+    }
+    return ('http://127.0.0.1:$port', '', token);
+  }
+
+  Future<String> _simRead(Map<String, dynamic> args) async {
+    final (base, missing, token) = _bridgeEndpoint();
+    if (base == null) return missing;
+    final names = (args['datarefs'] as List?)
+            ?.whereType<String>()
+            .take(32)
+            .toList() ??
+        const <String>[];
+    if (names.isEmpty) return 'datarefs: list at least one name.';
+    try {
+      final res = await _bridgeRest.post<Map<String, dynamic>>(
+        '$base/read',
+        data: {'datarefs': names},
+        options: Options(headers: {'Authorization': 'Bearer $token'}),
+      );
+      final data = res.data ?? const <String, dynamic>{};
+      final values = data['values'] as Map? ?? const {};
+      final notFound = data['missing'] as List? ?? const [];
+      final b = StringBuffer('## Dataref values');
+      b.writeln();
+      for (final name in names) {
+        final v = values[name];
+        b.writeln('- $name = ${v ?? '(unavailable in this flight)'}');
+      }
+      if (notFound.isNotEmpty) {
+        b.writeln();
+        b.writeln('${notFound.length} name(s) not found — check spelling or '
+            'the aircraft may not expose them.');
+      }
+      return b.toString().trim();
     } on DioException catch (e) {
-      if (e.response?.statusCode == 403) {
-        return (null, 'X-Plane refuses incoming API traffic — allow it in '
-            'the simulator (Settings → Network).');
-      }
-      if (e.response?.statusCode == 404) {
-        // Pre-12.1.4 server — confirm v1.
-        try {
-          await _simRest.get('$host/api/v1/datarefs/count');
-          capabilities = null;
-        } on Exception {
-          return (null, 'X-Plane Web API unreachable on $host. The '
-              'simulator must be running (X-Plane 12.1.1+).');
-        }
-      } else {
-        return (null, 'X-Plane Web API unreachable on $host. The simulator '
-            'must be running (X-Plane 12.1.1+).');
-      }
+      return 'Bridge read failed: ${e.response?.statusCode ?? e.message}';
     }
-    final negotiation = negotiateApiVersion(capabilities);
-    if (negotiation is ApiTooOld) {
-      return (null, 'X-Plane is older than 12.1.1 — the local Web API is '
-          'not available.');
+  }
+
+  Future<String> _simWrite(Map<String, dynamic> args) async {
+    final (base, missing, token) = _bridgeEndpoint();
+    if (base == null) return missing;
+    final dataref = args['dataref'] as String?;
+    final value = args['value'];
+    if (dataref == null || value is! num) {
+      return 'dataref (String) and value (number) are required.';
     }
-    _simApiVersion = negotiation.version;
-    return ('$host/api/${negotiation.version}', null);
+    try {
+      final res = await _bridgeRest.post<Map<String, dynamic>>(
+        '$base/write',
+        data: {'dataref': dataref, 'value': value},
+        options: Options(
+          headers: {'Authorization': 'Bearer $token'},
+          validateStatus: (status) => status != null && status < 500,
+        ),
+      );
+      final data = res.data ?? const <String, dynamic>{};
+      return '${data['ok'] ?? data['error'] ?? 'unknown outcome'}';
+    } on DioException catch (e) {
+      return 'Bridge write failed: ${e.response?.statusCode ?? e.message}';
+    }
   }
 
   Future<String> _getSimState(Map<String, dynamic> args) async {
-    final host = 'http://127.0.0.1:$_simPort';
-    var base = _simApiVersion == null ? null : '$host/api/$_simApiVersion';
-    if (base == null) {
-      final (probedBase, reason) = await _probeSimApi(host);
-      if (probedBase == null) return reason!;
-      base = probedBase;
+    final port = Platform.environment['FLIGHTSTUDIO_BRIDGE_PORT']?.trim();
+    final token = Platform.environment['FLIGHTSTUDIO_BRIDGE_TOKEN']?.trim();
+    if (port == null || port.isEmpty || token == null || token.isEmpty) {
+      return 'Simulator state is unavailable: the FlightStudio app is not '
+          'running (it hosts the telemetry Bridge). Start the Flight Studio '
+          'desktop app and connect the simulator there.';
     }
     try {
-      var ids = _simStateIds;
-      if (ids == null) {
-        ids = await _resolveSimDatarefs(base);
-        // Cache ONLY a non-empty resolution: before the first flight load
-        // no datarefs exist, and caching the empty result would freeze
-        // the tool at "no flight" forever.
-        if (ids.isNotEmpty) _simStateIds = ids;
+      final res = await _bridgeRest.get<Map<String, dynamic>>(
+        'http://127.0.0.1:$port/state',
+        options: Options(headers: {'Authorization': 'Bearer $token'}),
+      );
+      final data = res.data;
+      if (data == null) return 'Simulator state unavailable.';
+      final linkState = '${data['state'] ?? ''}';
+      if (linkState != 'connected') {
+        return 'Simulator is not connected (state: $linkState). Connect '
+            'it in the Flight Studio app (Settings → Simulator).';
       }
-      final values = <String, num>{};
-      for (final entry in ids.entries) {
-        final data = await _readDataref(base, entry.value);
-        if (data != null) values[entry.key] = data;
+      final t = data['telemetry'];
+      if (t is! Map) {
+        return 'Simulator is connected but no flight is loaded yet — '
+            'datarefs appear once a flight starts.';
       }
-      if (!values.containsKey('lat') || !values.containsKey('lon')) {
-        // Either no flight is loaded OR every id died (sim restarted).
-        if (ids.isNotEmpty && _simStateIds != null) {
-          // Ids were cached but read back nothing — re-resolve once: the
-          // session ids are invalid after a sim restart.
-          _simStateIds = null;
-          return await _getSimState(args);
-        }
-        return 'No flight loaded in X-Plane yet — datarefs appear once a '
-            'flight starts. Ask the user to load a flight.';
-      }
-      double? v(String k) => values[k]?.toDouble();
-      String fmt(String k, String unit, {int digits = 1}) =>
-          v(k) == null ? '—' : '${v(k)!.toStringAsFixed(digits)}$unit';
-      final apOn = v('apServos');
+      final raw = data['raw'];
       final b = StringBuffer('## Aircraft state');
       b.writeln();
-      b.writeln('- Position: ${v('lat')!.toStringAsFixed(4)}, '
-          '${v('lon')!.toStringAsFixed(4)}');
-      // elevM is metres MSL (DataRefs.txt) → ft; gsMs/tasMs are m/s → kt;
-      // vsFpm (vh_ind_fpm) is native fpm; ias/ap are already kias/feet.
-      b.writeln('- Altitude: '
-          '${v('elevM') == null ? '—' : '${mToFt(v('elevM')!).round()} ft MSL'}'
-          ' · ${fmt('aglFt', ' ft AGL', digits: 0)}');
-      b.writeln('- Speeds: IAS ${fmt('iasKt', ' kt')} · TAS '
-          '${v('tasMs') == null ? '—' : '${msToKt(v('tasMs')!).toStringAsFixed(1)} kt'}'
-          ' · GS '
-          '${v('gsMs') == null ? '—' : '${msToKt(v('gsMs')!).toStringAsFixed(1)} kt'}'
-          ' · VS ${fmt('vsFpm', ' fpm', digits: 0)}');
-      b.writeln('- Heading: true ${fmt('hdgTrue', '°')} · magnetic '
-          '${fmt('hdgMag', '°')}');
-      b.writeln('- Attitude: pitch ${fmt('pitch', '°')} · roll '
-          '${fmt('roll', '°')}');
-      b.writeln('- Autopilot: ${apOn == null ? 'unknown' : (apOn != 0 ? 'ENGAGED' : 'OFF')}'
-          ' · alt ${fmt('apAltFt', ' ft', digits: 0)} · hdg '
-          '${fmt('apHdg', '°')} · spd ${fmt('apSpdKt', ' kt')}');
+      b.writeln('- Position: ${t['latitude']}, ${t['longitude']}');
+      b.writeln('- Altitude: ${t['altitudeFt']} ft MSL'
+          ' · AGL ${t['altitudeAglFt'] ?? '—'} ft');
+      b.writeln('- Speeds: IAS ${t['indicatedAirspeedKt'] ?? '—'} kt'
+          ' · TAS ${t['trueAirspeedKt'] ?? '—'} kt'
+          ' · GS ${t['groundSpeedKt'] ?? '—'} kt'
+          ' · VS ${t['verticalSpeedFpm'] ?? '—'} fpm');
+      b.writeln('- Heading: true ${t['headingDeg'] ?? '—'}°'
+          ' · magnetic ${t['headingMagDeg'] ?? '—'}°');
+      b.writeln('- Attitude: pitch ${t['pitchDeg'] ?? '—'}°'
+          ' · roll ${t['rollDeg'] ?? '—'}°');
+      final apOn = t['autopilotOn'];
+      b.writeln('- Autopilot: ${apOn == null ? 'unknown' : (apOn == true ? 'ENGAGED' : 'OFF')}'
+          ' · alt ${t['apAltitudeFt'] ?? '—'} ft'
+          ' · hdg ${t['apHeadingDeg'] ?? '—'}°'
+          ' · spd ${t['apSpeedKt'] ?? '—'} kt');
+      if (raw is Map && raw.isNotEmpty) {
+        b.writeln('- Raw datarefs: ${raw.length} values available '
+            '(the sim_read tool lands next for arbitrary access)');
+      }
       return b.toString().trim();
-    } on Exception catch (e) {
-      // The negotiated version/base may have gone stale (sim restarted) —
-      // drop both caches so the next call re-probes.
-      _simStateIds = null;
-      _simApiVersion = null;
-      return 'Sim state read failed: $e';
-    }
-  }
-
-  /// Reads one dataref value; null on 404 (invalid id after a sim
-  /// restart) so the caller can re-resolve.
-  static Future<num?> _readDataref(String base, int id) async {
-    try {
-      final res = await _simRest.get<dynamic>(
-        '$base/datarefs/$id/value',
-      );
-      final data = res.data is Map ? (res.data as Map)['data'] : res.data;
-      if (data is num) return data;
-      if (data is List && data.isNotEmpty && data.first is num) {
-        return data.first as num;
-      }
-      return null;
     } on DioException catch (e) {
-      if (e.response?.statusCode == 404) return null;
-      rethrow;
+      return 'Simulator state read failed: '
+          '${e.response?.statusCode ?? e.message}';
     }
-  }
-
-  /// Resolves the sim-state dataref names to session ids (one REST query
-  /// per name; 404 = unknown on this aircraft — skipped silently).
-  static Future<Map<String, int>> _resolveSimDatarefs(String base) async {
-    final out = <String, int>{};
-    for (final entry in _simStateNames.entries) {
-      try {
-        final res = await _simRest.get<Map<String, dynamic>>(
-          '$base/datarefs',
-          queryParameters: {
-            'filter[name]': entry.value,
-            'fields': 'id,name',
-          },
-        );
-        final list = res.data?['data'];
-        if (list is! List || list.isEmpty) continue;
-        for (final row in list) {
-          if (row is Map<String, dynamic> && row['name'] == entry.value) {
-            final id = row['id'];
-            if (id is int) out[entry.key] = id;
-            break;
-          }
-        }
-      } on DioException catch (e) {
-        if (e.response?.statusCode == 404) continue; // Not this aircraft.
-        rethrow; // Transport failure — caller handles.
-      }
-    }
-    return out;
   }
 
   // ── charts_read ───────────────────────────────────────────────────────────

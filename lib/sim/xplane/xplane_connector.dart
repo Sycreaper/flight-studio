@@ -32,6 +32,12 @@ class XPlaneConnector extends SimulatorConnector {
   final _telemetry =
       StreamController<SimTelemetry>.broadcast(sync: false);
 
+  /// Raw dataref name→value companions of each telemetry snapshot (same
+  /// batch, unconverted) — the TelemetryStore publishes these for the
+  /// IPC/read paths.
+  final _rawUpdates =
+      StreamController<Map<String, num>>.broadcast(sync: false);
+
   @override
   SimulatorType get simulatorType => SimulatorType.xplane12;
 
@@ -45,8 +51,16 @@ class XPlaneConnector extends SimulatorConnector {
   @override
   Stream<SimTelemetry> get telemetry => _telemetry.stream;
 
+  /// Raw name→value stream; one element per telemetry snapshot, carrying
+  /// the unconverted accumulated values of the whole manifest.
+  Stream<Map<String, num>> get rawUpdates => _rawUpdates.stream;
+
   /// The X-Plane version reported by the probe (after connect).
   String? get xplaneVersion => _xplaneVersion;
+
+  /// The negotiated live transport — the Bridge Control Service reads and
+  /// writes through this. Null while disconnected.
+  XPlaneTransport? get transport => _transport;
 
   /// Whether a position fix has arrived yet (false while the sim shows
   /// the main menu / loads the first flight — datarefs don't exist
@@ -178,6 +192,13 @@ class XPlaneConnector extends SimulatorConnector {
 
     double? opt(String key) => _values[_ids[key]]?.toDouble();
 
+    // Raw companions: the accumulated manifest values, by NAME.
+    final raw = <String, num>{
+      for (final entry in _ids.entries)
+        if (_values[entry.value] != null) entry.key: _values[entry.value]!,
+    };
+
+    _rawUpdates.add(raw);
     _telemetry.add(
       SimTelemetry(
         latitude: lat.toDouble(),

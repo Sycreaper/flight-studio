@@ -1151,6 +1151,12 @@ class AppLocalizationsZh extends AppLocalizations {
   String get mcpToolSendSimCommand => '发送模拟器指令';
 
   @override
+  String get mcpToolSimRead => '读取模拟器数据';
+
+  @override
+  String get mcpToolSimWrite => '写入模拟器数据';
+
+  @override
   String get aiDeleteLettaData => '删除 Letta 数据';
 
   @override

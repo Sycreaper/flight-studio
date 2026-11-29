@@ -29,6 +29,11 @@ export function buildMcpServers():
     // X-Plane Web API port for the get_sim_state tool (app-set).
     const xplanePort = process.env.FLIGHTSTUDIO_XPLANE_PORT?.trim();
     if (xplanePort) env.FLIGHTSTUDIO_XPLANE_PORT = xplanePort;
+    // Bridge IPC coordinates (app's telemetry store) for get_sim_state.
+    const bridgePort = process.env.FLIGHTSTUDIO_BRIDGE_PORT?.trim();
+    if (bridgePort) env.FLIGHTSTUDIO_BRIDGE_PORT = bridgePort;
+    const bridgeToken = process.env.FLIGHTSTUDIO_BRIDGE_TOKEN?.trim();
+    if (bridgeToken) env.FLIGHTSTUDIO_BRIDGE_TOKEN = bridgeToken;
     return {
         "flightstudio-core": {
             type: "stdio",

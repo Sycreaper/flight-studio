@@ -65,15 +65,32 @@ CoreToolServer _serverWithScratchDb({String auditPath = ''}) {
 }
 
 void main() {
-  test('registry exposes the three L1 aeronautical tools', () {
+  test('registry exposes the aeronautical + simulator bridge tools', () {
     final server = _serverWithScratchDb();
     addTearDown(server.dispose);
     final names = server.tools.map((t) => t.name).toList();
-    expect(names, containsAll(['get_airport_data', 'charts_read', 'weather_read']));
-    for (final t in server.tools) {
-      expect(t.level, SafetyLevel.publicData);
-      expect(t.schema['type'], 'object');
+    expect(names, containsAll([
+      'get_airport_data',
+      'charts_read',
+      'weather_read',
+      'get_sim_state',
+      'sim_read',
+    ]));
+    // Read tools are L1 (auto-allowed with a record card).
+    for (final name in [
+      'get_airport_data',
+      'charts_read',
+      'weather_read',
+      'get_sim_state',
+      'sim_read',
+    ]) {
+      final tool = server.tools.firstWhere((t) => t.name == name);
+      expect(tool.level, SafetyLevel.publicData, reason: name);
+      expect(tool.schema['type'], 'object', reason: name);
     }
+    // The write tool is L3 — the manual approval card, always.
+    final write = server.tools.firstWhere((t) => t.name == 'sim_write');
+    expect(write.level, SafetyLevel.confirmedWrite);
     // MCP-qualified lookup.
     expect(
       server.toolByName('mcp__flightstudio-core__get_airport_data')?.name,

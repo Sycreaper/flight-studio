@@ -2342,6 +2342,18 @@ abstract class AppLocalizations {
   /// **'Send simulator command'**
   String get mcpToolSendSimCommand;
 
+  /// No description provided for @mcpToolSimRead.
+  ///
+  /// In en, this message translates to:
+  /// **'Read simulator datarefs'**
+  String get mcpToolSimRead;
+
+  /// No description provided for @mcpToolSimWrite.
+  ///
+  /// In en, this message translates to:
+  /// **'Write simulator dataref'**
+  String get mcpToolSimWrite;
+
   /// No description provided for @aiDeleteLettaData.
   ///
   /// In en, this message translates to:

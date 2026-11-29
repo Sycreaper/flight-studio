@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/logging/app_log.dart';
 import '../../data/settings/settings_keys.dart';
+import '../../sim/bridge/bridge_service.dart';
 import 'gateway_client.dart';
 
 /// Owns the Agent Gateway subprocess lifecycle.
@@ -101,6 +102,16 @@ class GatewayProcess {
               ) ?? 8086}';
     } on Exception {
       // Settings unavailable (tests) — the tool falls back to 8086.
+    }
+    // Bridge IPC coordinates — how the MCP server's get_sim_state (and
+    // later read/control tools) reaches the app's telemetry store.
+    final bridgePort = BridgeService.instance.ipcPort;
+    if (bridgePort != null) {
+      env['FLIGHTSTUDIO_BRIDGE_PORT'] = '$bridgePort';
+      final bridgeToken = BridgeService.instance.ipcToken;
+      if (bridgeToken != null) {
+        env['FLIGHTSTUDIO_BRIDGE_TOKEN'] = bridgeToken;
+      }
     }
     final cwd = Directory.current.path;
     if (await File(p.join(cwd, 'bin', 'mcp_flightstudio_core.dart'))

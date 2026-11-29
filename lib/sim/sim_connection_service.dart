@@ -6,6 +6,8 @@ import 'package:flutter/foundation.dart';
 import '../core/logging/app_log.dart';
 import '../data/settings/settings_controller.dart';
 import '../data/settings/simulator_install.dart';
+import 'bridge/bridge_service.dart';
+import 'bridge/telemetry_store.dart';
 import 'simulator_connector.dart';
 import 'xplane/xplane_connector.dart';
 
@@ -21,15 +23,25 @@ class SimConnectionService extends ChangeNotifier {
 
   SimulatorConnector? _connector;
   StreamSubscription<SimTelemetry>? _sub;
+  StreamSubscription<Map<String, num>>? _rawSub;
   Timer? _throttleTimer;
 
+  /// The Bridge's authoritative store — THE one telemetry cache, shared
+  /// with the IPC server. (Alias of `BridgeService.instance.store`;
+  /// a second instance here once made `/state` report disconnected
+  /// while `/read` served live values — never create another store.)
+  TelemetryStore get store => BridgeService.instance.store;
+
   /// Throttled latest telemetry (null while disconnected / before the
-  /// first position fix). Map marker and panels listen to this.
+  /// first position fix). DEPRECATED consumer surface — prefer reading
+  /// [BridgeService.instance.store]; kept because the map marker and the
+  /// aircraft panel already listen here.
   final ValueNotifier<SimTelemetry?> telemetry = ValueNotifier(null);
 
   SimConnectionState _state = SimConnectionState.disconnected;
   String? _error;
   String? _xplaneVersion;
+  Map<String, num> _latestRaw = const {};
 
   SimConnectionState get state => _state;
   String? get error => _error;
@@ -39,6 +51,10 @@ class SimConnectionService extends ChangeNotifier {
 
   /// Whether the active connector is an X-Plane Web API link.
   bool get isXPlane => _connector is XPlaneConnector;
+
+  /// The live connector (null while disconnected) — the Bridge's control
+  /// endpoints reach its transport through this.
+  SimulatorConnector? get activeConnector => _connector;
 
   /// Auto-connects to the first X-Plane install when the auto-connect
   /// setting is on. Called once at app start (skipped in tests — the
@@ -77,12 +93,20 @@ class SimConnectionService extends ChangeNotifier {
       _xplaneVersion =
           connector is XPlaneConnector ? connector.xplaneVersion : null;
       _state = SimConnectionState.connected;
+      store
+        ..state = SimConnectionState.connected
+        ..xplaneVersion = _xplaneVersion;
       AppLog.i('sim-link', 'connected (X-Plane $_xplaneVersion)');
       _sub = connector.telemetry.listen(
         _onTelemetry,
         onError: (Object _) => _onLinkLost(),
         onDone: _onLinkLost,
       );
+      if (connector is XPlaneConnector) {
+        _rawSub = connector.rawUpdates.listen(
+          (raw) => _latestRaw = raw,
+        );
+      }
     } on Exception catch (e) {
       _error = e.message;
       _state = SimConnectionState.error;
@@ -102,6 +126,9 @@ class SimConnectionService extends ChangeNotifier {
       _state = SimConnectionState.error;
       _error = 'simulator connection lost';
       telemetry.value = null;
+      store
+        ..markState(SimConnectionState.error)
+        ..clear();
       AppLog.w('sim-link', 'link lost mid-session');
       notifyListeners();
     }
@@ -111,6 +138,9 @@ class SimConnectionService extends ChangeNotifier {
     // Throttle to ~5 Hz: coalesce pushes into the latest value, flushed
     // on a 200 ms cadence while updates keep arriving.
     telemetry.value = value;
+    // Publish into the Bridge store together with the raw companion
+    // batch captured from rawUpdates (same source batch, same tick).
+    store.publish(value, _latestRaw);
     _throttleTimer ??= Timer(const Duration(milliseconds: 200), () {
       _throttleTimer = null;
     });
@@ -121,11 +151,17 @@ class SimConnectionService extends ChangeNotifier {
   Future<void> disconnect() async {
     await _sub?.cancel();
     _sub = null;
+    await _rawSub?.cancel();
+    _rawSub = null;
     _throttleTimer?.cancel();
     _throttleTimer = null;
     await _connector?.disconnect();
     _connector = null;
     telemetry.value = null;
+    _latestRaw = const {};
+    store
+      ..markState(SimConnectionState.disconnected)
+      ..clear();
     _state = SimConnectionState.disconnected;
     _error = null;
     _xplaneVersion = null;

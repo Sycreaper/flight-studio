@@ -45,6 +45,7 @@ CI (`.github/workflows/ci.yml`) runs flutter analyze+test, gateway build+test, a
 | `Navdata in X-Plane 11 and 12.md` | How the navdata files fit together (single dataset, referential integrity, scenery_packs precedence semantics, the 11.50/12 spec split) — the design rationale behind `NavdataImporter`'s import order and the scenery-packs plan. |
 | `Weather Datarefs in X-Plane 12.md` | The CURRENT weather dataref tree (`sim/weather/aircraft/` + `sim/weather/region/`), array-handling rules, and the deprecation of the old `sim/aircraft/` weather refs — consult before touching weather features. |
 | `Weather Radar Data.md` | The UDP RADR protocol for weather radar rendering (roadmap material; not wired into the app). |
+| `FlyWithLua_Manual_en.md` | The FlyWithLua NG reference manual — THE authority for the Bridge's Lua Adapter (`lib/sim/bridge/`): `create_command`/`add_macro` registrations, custom dataref creation, script lifecycle (Scripts folder, quarantine), and what the bundled `simulator_addons/xplane/flightstudio_bridge.lua` may safely do. Read before touching the Lua side. |
 | `Flightplan files - v11 .fms file format.md` | The .fms flight-plan export format (Output/FMS Plans) — for the planned route export feature. |
 | `Astronomical data (astro.dat) File Format Specification.md` | Star catalog format (roadmap; sun/moon rendering). |
 | `lights.txt File Format.md` | Scenery light definitions — relevant to future airport-visualization work. |

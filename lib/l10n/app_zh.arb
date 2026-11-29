@@ -406,6 +406,8 @@
   "mcpToolRenderMap": "地图渲染",
   "mcpToolSetComFrequency": "设置 COM 频率",
   "mcpToolSendSimCommand": "发送模拟器指令",
+  "mcpToolSimRead": "读取模拟器数据",
+  "mcpToolSimWrite": "写入模拟器数据",
   "aiDeleteLettaData": "删除 Letta 数据",
   "aiDeleteLettaDataDesc": "将永久删除全部 Letta 数据——智能体、会话、长期记忆与已存储的提供商密钥（C:\\Users\\<你>\\.letta）。此操作不可撤销。下一条消息将重新初始化副驾驶。",
   "aiDeleteLettaDataFailed": "删除 Letta 数据失败——网关可能仍在运行，请重试。",

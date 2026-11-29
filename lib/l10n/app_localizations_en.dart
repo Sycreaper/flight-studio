@@ -1164,6 +1164,12 @@ class AppLocalizationsEn extends AppLocalizations {
   String get mcpToolSendSimCommand => 'Send simulator command';
 
   @override
+  String get mcpToolSimRead => 'Read simulator datarefs';
+
+  @override
+  String get mcpToolSimWrite => 'Write simulator dataref';
+
+  @override
   String get aiDeleteLettaData => 'Delete Letta data';
 
   @override

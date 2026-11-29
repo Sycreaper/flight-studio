@@ -49,6 +49,10 @@ String toolDisplayName(String rawTool, AppLocalizations l10n) {
       return l10n.mcpToolSearchManual;
     case 'get_sim_state':
       return l10n.mcpToolSimState;
+    case 'sim_read':
+      return l10n.mcpToolSimRead;
+    case 'sim_write':
+      return l10n.mcpToolSimWrite;
     case 'propose_action_plan':
       return l10n.mcpToolActionPlan;
     case 'render_map':
