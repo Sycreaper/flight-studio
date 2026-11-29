@@ -162,10 +162,10 @@ class AppLocalizationsEn extends AppLocalizations {
   String get aiLevel1 => 'L1 · Auto data';
 
   @override
-  String get aiLevel2 => 'L2 · Reserved';
+  String get aiLevel2 => 'L2 · Writes allowed';
 
   @override
-  String get aiLevel3 => 'L3 · Reserved';
+  String get aiLevel3 => 'L3 · Full trust';
 
   @override
   String get tabMapUnnamed => 'Map';

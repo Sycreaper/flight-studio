@@ -1,4 +1,4 @@
-/// FlightStudio AI tool policy (v5) — how every copilot tool call is
+/// FlightStudio AI tool policy (v7) — how every copilot tool call is
 /// classified and gated. The user picks the granted level (L0–L3) next to
 /// the reasoning chip; the session runs in `strict` permission mode and
 /// the canUseTool bridge routes ALL tool calls through here.
@@ -9,11 +9,14 @@
 /// - **Bash-style command tools** (`Bash`, `exec_command`, `write_stdin`):
 ///   DENIED at every level, without any record — the copilot never
 ///   drives the host shell.
-/// - **FlightStudio MCP read tools** (navdata, charts, weather, sim
-///   state, map render, action-plan proposal): L0 → manual approval
+/// - **Read tools** (registered read-kind tools): L0 → manual approval
 ///   card; L1+ → auto-allowed with a record card in the transcript.
-/// - **FlightStudio MCP write tools** (simulator commands, COM writes):
-///   manual approval card at EVERY level — writes never auto-run.
+/// - **Write tools** (sim_write, set_com_frequency, send_sim_command, …):
+///   L0/L1 → DENIED outright (the card never appears); L2 → manual
+///   approval card with NO content restriction (the user approves each
+///   exact write); L3 → RUNS WITHOUT A CARD — full trust, every call
+///   still audited. The Bridge enforces read-back, not allowlists
+///   (policy v7).
 /// - **Everything else** (unregistered MCP tools, other harness tools
 ///   like `Read`/`Edit`/`Task`, unknown names): manual approval card at
 ///   every level — the user decides. Nothing is blanket-denied except
@@ -97,6 +100,36 @@ export function isMcpQualified(tool: string): boolean {
     return tool.trim().toLowerCase().startsWith("mcp__");
 }
 
+/// The app-injected official catalog paths (see gateway_process.dart —
+/// resolved from the configured X-Plane install). Reads of EXACTLY these
+/// files are auto-allowed: the copilot must look dataref/command names up
+/// instead of guessing, and a manual card per lookup would defeat that.
+export function trustedReferencePaths(): string[] {
+    const paths = [
+        process.env.FLIGHTSTUDIO_DATAREFS_PATH,
+        process.env.FLIGHTSTUDIO_COMMANDS_PATH,
+    ];
+    return paths.filter((p): p is string => p != null && p.trim().length > 0);
+}
+
+/// Whether a harness `Read`-style call targets one of the trusted
+/// reference files (exact path match — the allowlist is the two catalog
+/// files, NOT a directory prefix; anything else still asks the card).
+export function isTrustedReferenceRead(
+    toolName: string,
+    input: Record<string, unknown>,
+): boolean {
+    const tool = toolName.trim().toLowerCase();
+    if (tool !== "read" && !tool.endsWith("__read")) return false;
+    const rawPath = input["file_path"] ?? input["path"] ?? input["filePath"];
+    if (typeof rawPath !== "string") return false;
+    // Normalize separators before comparing.
+    const normalized = rawPath.trim().replaceAll("\\", "/").toLowerCase();
+    return trustedReferencePaths().some((p) =>
+        p.trim().replaceAll("\\", "/").toLowerCase() === normalized,
+    );
+}
+
 /// [granted] may come per-turn from the Flutter message send.
 export function evaluateToolCall(
     tool: string,
@@ -148,14 +181,39 @@ export function evaluateToolCall(
                 reason: "L0 — every tool call needs manual confirmation",
             };
         }
-        // Write tools NEVER auto-run — manual card at every level.
+        // Write tools (sim_write, set_com_frequency, send_sim_command, …):
+        // policy v7 — L0/L1 deny outright (a copilot not granted write
+        // access must never see the card); L2 surfaces the manual card
+        // with NO content restriction; L3 RUNS without a card — full
+        // trust, audited only.
+        if (granted <= 1) {
+            return {
+                allowed: false,
+                kind,
+                requiresApproval: false,
+                autoAllowed: false,
+                silent: false,
+                reason: `write tool ("${tool}") denied — switch the AI `
+                    + "access level to L2 or L3 to allow writes",
+            };
+        }
+        if (granted >= 3) {
+            return {
+                allowed: true,
+                kind,
+                requiresApproval: false,
+                autoAllowed: true,
+                silent: false,
+                reason: "write tool — L3 full trust (audited, no card)",
+            };
+        }
         return {
             allowed: true,
             kind,
             requiresApproval: true,
             autoAllowed: false,
             silent: false,
-            reason: "write tool — manual confirmation at every level",
+            reason: "write tool — manual confirmation (no content limit)",
         };
     }
     // Unregistered MCP tools and other harness tools (Read, Edit, Task,

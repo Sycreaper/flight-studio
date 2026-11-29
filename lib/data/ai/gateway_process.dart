@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/logging/app_log.dart';
 import '../../data/settings/settings_keys.dart';
+import '../../data/settings/simulator_install.dart';
 import '../../sim/bridge/bridge_service.dart';
 import 'gateway_client.dart';
 
@@ -25,6 +26,11 @@ class GatewayProcess {
 
   Process? _process;
   Future<bool>? _starting;
+
+  /// Catalog paths resolved at the last spawn (null before the first
+  /// spawn / when the install has no catalogs) — the per-turn chat
+  /// context reads these to point the copilot at the official files.
+  ({String datarefsPath, String? commandsPath})? catalogPaths;
 
   /// Bearer token for THIS app's gateway session. Generated before each
   /// spawn and handed to the gateway via `FLIGHTSTUDIO_GATEWAY_TOKEN`; the
@@ -112,6 +118,41 @@ class GatewayProcess {
       if (bridgeToken != null) {
         env['FLIGHTSTUDIO_BRIDGE_TOKEN'] = bridgeToken;
       }
+    }
+    // Reference-file paths for the MCP tools' guidance: the official
+    // dataref/command catalogs of the configured X-Plane install. The
+    // tools' descriptions point the AI at these (env-resolved at
+    // runtime) so it never guesses dataref names. Also cached in
+    // [catalogPaths] for the per-turn context the app itself sends.
+    try {
+      final sims = await SharedPreferencesAsync().getString(
+            SettingsKeys.simulators,
+          ) ??
+          '';
+      final first = SimulatorInstall.decodeList(sims)
+          .where((s) => s.type == SimulatorType.xplane12)
+          .firstOrNull;
+      if (first != null) {
+        final plugins = p.join(first.path, 'Resources', 'plugins');
+        final datarefs = File(p.join(plugins, 'DataRefs.txt'));
+        final commands = File(p.join(plugins, 'Commands.txt'));
+        if (await datarefs.exists()) {
+          env['FLIGHTSTUDIO_DATAREFS_PATH'] = datarefs.path;
+        }
+        if (await commands.exists()) {
+          env['FLIGHTSTUDIO_COMMANDS_PATH'] = commands.path;
+        }
+        if (await datarefs.exists()) {
+          catalogPaths = (
+            datarefsPath: datarefs.path,
+            commandsPath:
+                await commands.exists() ? commands.path : null,
+          );
+        }
+      }
+    } on Exception {
+      // Settings/format unavailable (tests) — tools fall back to generic
+      // guidance without a concrete path.
     }
     final cwd = Directory.current.path;
     if (await File(p.join(cwd, 'bin', 'mcp_flightstudio_core.dart'))

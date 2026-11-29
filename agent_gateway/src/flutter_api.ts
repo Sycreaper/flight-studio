@@ -67,14 +67,26 @@ export function registerFlutterApi(
     });
 
     app.post<{
-        Body: { text?: string; conversationId?: string; aiLevel?: number };
+        Body: {
+            text?: string;
+            conversationId?: string;
+            aiLevel?: number;
+            context?: string;
+        };
     }>("/agent/message", async (request, reply) => {
             const text = (request.body?.text ?? "").trim();
             if (!text) return reply.code(400).send({error: "text is required"});
             const conversationId = request.body?.conversationId?.trim() || undefined;
             const aiLevel = request.body?.aiLevel;
+            // Per-turn context from the app (catalog paths, link state) —
+            // wrapped as a system note so the model reads it as context,
+            // not as the user's words.
+            const context = request.body?.context?.trim() || undefined;
+            const effectiveText = context
+                ? `<context>\n${context}\n</context>\n\n${text}`
+                : text;
             const result = await runtime.runTurn(
-                text,
+                effectiveText,
                 conversationId,
                 aiLevel != null && Number.isInteger(aiLevel) && aiLevel >= 0 && aiLevel <= 3
                     ? aiLevel

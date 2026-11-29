@@ -315,10 +315,13 @@ class _ReasoningMenu extends StatelessWidget {
   }
 }
 
-/// AI access-level chip (access level L0–L3) — L0 makes every tool call wait
-/// for the manual approval card; L1+ auto-allows data reads (recorded as
-/// cards); write tools and other harness tools always wait for the manual
-/// card; bash commands are always denied; skills always run.
+/// AI access-level chip (access level L0–L3) — L0 makes every tool call
+/// wait for the manual approval card; L1 auto-allows data reads and
+/// DENIES writes; L2 additionally allows writes behind the manual
+/// approval card with no content restriction; L3 runs EVERYTHING without
+/// a card (full trust, audited); unregistered/harness tools always wait
+/// for the manual card; bash commands are always denied; skills always
+/// run.
 class _AiLevelMenu extends StatelessWidget {
   @override
   Widget build(BuildContext context) {

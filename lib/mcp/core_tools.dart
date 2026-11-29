@@ -89,6 +89,33 @@ class CoreToolServer {
   }
 
   /// The FlightStudio Core tool registry.
+  /// The X-Plane install's official catalog files (env-resolved, null
+  /// when the app could not resolve an install). Tool descriptions point
+  /// the AI here so dataref/command names are looked up, never guessed.
+  static String? get _datarefsCatalogPath =>
+      Platform.environment['FLIGHTSTUDIO_DATAREFS_PATH'];
+  static String? get _commandsCatalogPath =>
+      Platform.environment['FLIGHTSTUDIO_COMMANDS_PATH'];
+
+  /// Guidance suffix shared by the sim tools: where to find names/units.
+  static String get _catalogGuidance {
+    final path = _datarefsCatalogPath;
+    final commands = _commandsCatalogPath;
+    final commandHint = commands == null
+        ? ''
+        : ' Command names are in "$commands".';
+    if (path == null) {
+      return ' Dataref names are in the sim\'s DataRefs.txt (columns: '
+          'path, type, writable, units, description) — ask the user for '
+          'the exact name if unsure.$commandHint';
+    }
+    return ' NEVER guess dataref names — look them up first in '
+        '"$path" (the official X-Plane catalog; columns: path, type, '
+        'writable, units, description — read it with your file tool). '
+        'Beware unit traps: e.g. radios use kHz channel numbers '
+        '(com1_frequency_hz_833 is kHz, not Hz).$commandHint';
+  }
+
   List<CoreTool> get tools => [
         CoreTool(
           name: 'get_airport_data',
@@ -161,7 +188,7 @@ class CoreToolServer {
               'from the app\'s live telemetry Bridge; names not in the '
               'live manifest are resolved and read on demand. Use for '
               'anything beyond get_sim_state\'s fixed summary '
-              '(读取数据/参数).',
+              '(读取数据/参数).$_catalogGuidance',
           schema: const {
             'type': 'object',
             'properties': {
@@ -178,10 +205,13 @@ class CoreToolServer {
         ),
         CoreTool(
           name: 'sim_write',
-          description: 'Write one numeric X-Plane dataref (radios, '
-              'autopilot windows). Allowlist-limited; the value is read '
-              'back to confirm. The user must approve the permission card '
-              '(写入数据/设置频率/自动驾驶).',
+          description: 'Write one numeric X-Plane dataref. Any name is '
+              'writable at L2+ (the user approves each exact write on the '
+              'permission card); the value is read back to confirm. Radio '
+              'frequencies are kHz channel numbers '
+              '(e.g. com1_frequency_hz_833 = 121625 for 121.625 MHz). '
+              'Needs the AI level at L2 or L3. '
+              '(写入数据/设置频率/自动驾驶).$_catalogGuidance',
           schema: const {
             'type': 'object',
             'properties': {

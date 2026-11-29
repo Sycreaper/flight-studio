@@ -1,5 +1,7 @@
-// Bridge M2 — Control Service (allowlist, read-back verification) and
-// the IPC control endpoints it backs.
+// Bridge M2 — Control Service (read-back verification, no content gate)
+// and the IPC control endpoints it backs. Policy v6: the Bridge does
+// not judge content; the gateway ladder (L0/L1 deny writes, L2+ manual
+// card) is the boundary.
 
 import 'dart:convert';
 import 'dart:io';
@@ -12,70 +14,41 @@ import 'package:flight_studio/sim/xplane/xplane_web_client.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  group('ControlService', () {
-    test('write allowlist: radios/autopilot yes, arbitrary no', () {
-      expect(
-        ControlService.isWriteAllowed(
-          'sim/cockpit2/radios/actuators/com1_frequency_hz_833',
-        ),
-        isTrue,
-      );
-      expect(
-        ControlService.isWriteAllowed('sim/cockpit2/autopilot/heading_dial_deg'),
-        isTrue,
-      );
-      // The exact attack the audit feared: a write tool aimed at sim
-      // internals (position teleport) — refused at the Bridge layer.
-      expect(
-        ControlService.isWriteAllowed('sim/flightmodel/position/latitude'),
-        isFalse,
-      );
-      expect(
-        ControlService.isWriteAllowed('sim/operation/overwrite_me'),
-        isFalse,
-      );
-    });
-
-    test('command allowlist: sim/operation yes, arbitrary no', () {
-      expect(ControlService.isCommandAllowed('sim/operation/pause'), isTrue);
-      expect(
-        ControlService.isCommandAllowed('sim/flightmodel/evil'),
-        isFalse,
-      );
-    });
-
-    test('writeDataref: allowlisted write succeeds and reads back', () async {
-      final transport = FakeXPlaneTransport(
-        known: {'sim/cockpit2/autopilot/heading_dial_deg': 55},
-      );
-      final result = await ControlService().writeDataref(
-        transport,
-        'sim/cockpit2/autopilot/heading_dial_deg',
-        270,
-      );
-      expect(result, isA<ControlOk>());
-      expect(transport.writes.single.value, 270);
-    });
-
-    test('writeDataref: non-allowlisted name refused without touching sim',
+  group('ControlService (policy v6 — no content allowlist)', () {
+    test('writeDataref: any name goes through when the transport accepts',
         () async {
       final transport = FakeXPlaneTransport(
-        known: {'sim/flightmodel/position/latitude': 1},
+        known: {'sim/cockpit2/radios/actuators/transponder_code': 77},
       );
       final result = await ControlService().writeDataref(
         transport,
-        'sim/flightmodel/position/latitude',
-        31,
+        'sim/cockpit2/radios/actuators/transponder_code',
+        1227,
+      );
+      // No allowlist refusal — the write lands (the USER'S approval on
+      // the gateway card is the gate now).
+      expect(result, isA<ControlOk>());
+      expect(transport.writes.single.value, 1227);
+    });
+
+    test('writeDataref: read-back mismatch surfaces a failure', () async {
+      // The sim accepts but the aircraft manages the value itself.
+      final transport = _RevertingTransport();
+      final result = await ControlService().writeDataref(
+        transport,
+        'sim/cockpit2/radios/actuators/com1_frequency_hz_833',
+        // Write 118000; the aircraft reverts it to 121625.
+        118000,
       );
       expect(result, isA<ControlFailure>());
-      expect(transport.writes, isEmpty);
+      expect((result as ControlFailure).reason, contains('read back'));
     });
 
     test('writeDataref: unknown dataref name fails gracefully', () async {
       final transport = FakeXPlaneTransport();
       final result = await ControlService().writeDataref(
         transport,
-        'sim/cockpit2/autopilot/nonexistent',
+        'sim/cockpit2/no/such/dataref',
         1,
       );
       expect(result, isA<ControlFailure>());
@@ -96,7 +69,8 @@ void main() {
       expect(transport.commands, isEmpty);
     });
 
-    test('activateCommand: allowlisted command activates', () async {
+    test('activateCommand: any allowlisted-by-user command activates',
+        () async {
       final transport = FakeXPlaneTransport(
         knownCommands: {'sim/operation/pause': 9},
       );
@@ -163,7 +137,6 @@ void main() {
 
     test('/read serves subscribed store values and on-demand REST reads',
         () async {
-      // Subscribed value in the store.
       store.publish(_snap(), {'sim/flightmodel/position/psi': 95});
       final res = await call('/read', body: {
         'datarefs': [
@@ -180,24 +153,35 @@ void main() {
       expect((json['missing'] as List).single, 'sim/no/such/dataref');
     });
 
-    test('/write allowlisted name writes; non-allowlisted answers 403',
+    test('/write passes ANY dataref through (no allowlist refusal)',
         () async {
-      final ok = await call('/write', body: {
-        'dataref': 'sim/cockpit2/autopilot/heading_dial_deg',
-        'value': 270,
+      transport.known['sim/cockpit2/radios/actuators/transponder_code'] = 77;
+      final res = await call('/write', body: {
+        'dataref': 'sim/cockpit2/radios/actuators/transponder_code',
+        'value': 1227,
       });
-      expect(ok['status'], 200);
-      expect(transport.writes.single.value, 270);
+      expect(res['status'], 200);
+      expect(transport.writes.single.value, 1227);
+    });
 
-      final refused = await call('/write', body: {
-        'dataref': 'sim/flightmodel/position/latitude',
-        'value': 31,
-      });
-      expect(refused['status'], 403);
-      expect(
-        (refused['json'] as Map)['error'],
-        contains('allowlist'),
+    test('/write of a read-only dataref surfaces the sim refusal', () async {
+      final roTransport = FakeXPlaneTransport(
+        known: {'sim/x/readonly': 99},
+        readOnlyIds: {99},
       );
+      final roIpc = BridgeIpcServer(
+        store: store,
+        controlTransport: () => roTransport,
+      );
+      await roIpc.start();
+      addTearDown(roIpc.stop);
+      final res = await _callRaw(
+        roIpc,
+        '/write',
+        body: {'dataref': 'sim/x/readonly', 'value': 1},
+      );
+      expect(res['status'], 403);
+      expect((res['json'] as Map)['error'], contains('read-only'));
     });
 
     test('/command without a sim link answers 503', () async {
@@ -231,6 +215,21 @@ void main() {
       expect(cmdTransport.commands.single.id, 9);
     });
   });
+}
+
+/// Transport whose writeValue succeeds but whose read-back returns a
+/// different value (aircraft-managed dataref).
+class _RevertingTransport extends FakeXPlaneTransport {
+  _RevertingTransport()
+      : super(known: {'sim/cockpit2/radios/actuators/com1_frequency_hz_833': 5});
+
+  @override
+  Future<void> writeValue(int id, num value) async {
+    writes.add((id: id, value: value));
+  }
+
+  @override
+  Future<num?> readValue(int id) async => 121625; // stays at the old value
 }
 
 Future<Map<String, dynamic>> _callRaw(

@@ -31,15 +31,18 @@ export function phaseFromLoopStatus(status: string): string {
 
 /** Strips harness-injected wrapper tags (<system-reminder>,
  *  <task-notification>, …) from message text. User turns that consist
- *  ENTIRELY of wrappers are dropped by the caller. */
+ *  of wrappers are dropped by the caller. `context` is the app's
+ *  per-turn runtime note (catalog paths, link state) — stripped from
+ *  stored history so rehydrated conversations show only what the user
+ *  actually typed. */
 export function stripInjectedWrappers(text: string): string {
     return text
         .replace(
-            /<(system-reminder|task-notification|env-reminder|context-reminder|memory-reminder)[^>]*>[\s\S]*?<\/\1>/gi,
+            /<(system-reminder|task-notification|env-reminder|context-reminder|memory-reminder|context)[^>]*>[\s\S]*?<\/\1>/gi,
             "",
         )
         .replace(
-            /<(system-reminder|task-notification|env-reminder|context-reminder|memory-reminder)[^>]*\/>/gi,
+            /<(system-reminder|task-notification|env-reminder|context-reminder|memory-reminder|context)[^>]*\/>/gi,
             "",
         )
         .trim();

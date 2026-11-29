@@ -8,6 +8,8 @@ import '../../core/logging/app_log.dart';
 import '../../data/ai/gateway_client.dart';
 import '../../data/ai/gateway_process.dart';
 import '../../data/settings/api_key_entry.dart';
+import '../../sim/sim_connection_service.dart';
+import '../../sim/simulator_connector.dart';
 
 export '../../data/ai/gateway_client.dart' show GatewayConversation;
 
@@ -240,16 +242,46 @@ class ChatSession extends ChangeNotifier {
     manager.streamingSession = this;
 
     // 5. Fire the turn. Rejections carry the gateway's reason verbatim.
+    //    The `context` field injects runtime facts the gateway cannot
+    //    know itself — the X-Plane reference catalog paths (per-turn
+    //    guidance so the copilot looks dataref names up instead of
+    //    guessing) and the live link state.
     final rejectReason = await GatewayClient.instance.sendMessage(
       trimmed,
       conversationId: conversationId,
       aiLevel: manager.aiLevel,
+      context: _turnContext(),
     );
     _diag('sendMessage: ${rejectReason ?? 'accepted'}');
     if (rejectReason != null) {
       manager.streamingSession = null;
       fail('Letta: $rejectReason');
     }
+  }
+
+  /// Per-turn context injected with EVERY message: runtime facts the
+  /// gateway cannot derive — the X-Plane reference-catalog paths of the
+  /// configured install (so the copilot looks dataref/command names up
+  /// instead of guessing) and the live sim-link state.
+  String? _turnContext() {
+    final lines = <String>[];
+    final catalogs = GatewayProcess.instance.catalogPaths;
+    if (catalogs != null) {
+      lines.add('X-Plane DataRefs.txt (official dataref catalog — NEVER '
+          'guess dataref names, look them up here; columns: path, type, '
+          'writable, units, description; radio frequency datarefs are kHz '
+          'channel numbers, e.g. com1_frequency_hz_833 = 121625 for '
+          '121.625 MHz): ${catalogs.datarefsPath}');
+      final commands = catalogs.commandsPath;
+      if (commands != null) {
+        lines.add('X-Plane Commands.txt (official command catalog): '
+            '$commands');
+      }
+    }
+    final link = SimConnectionService.instance.state;
+    lines.add('Simulator link: ${link.name}'
+        '${link == SimConnectionState.connected ? ' (telemetry live)' : ''}');
+    return lines.isEmpty ? null : lines.join('\n');
   }
 
   /// Sends the user's decision on the pending tool approval (the embedded

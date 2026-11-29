@@ -111,20 +111,34 @@ test("L0 data reads go through the manual card flow", async () => {
     ]);
 });
 
-test("write tools require the manual card even at L3", async () => {
-    const deps = new FakeDeps();
-    deps.level = 3;
-    deps.port = instantPort(false);
-    const bridge = new ApprovalBridge(deps);
-    const result = await bridge.handleToolApproval("send_sim_command", {});
-    assert.equal(result.behavior, "deny");
-    const types = deps.emitted.map((e) => e.type);
-    assert.deepEqual(types, [
-        "approval_request",
-        "phase",
-        "approval_resolved",
-    ]);
-});
+test("write tools: L2 asks for the card, L3 runs without one (policy v7)",
+    async () => {
+        // L2 — the manual card, no content restriction.
+        const l2 = new FakeDeps();
+        l2.level = 2;
+        l2.port = instantPort(false);
+        const l2Result = await new ApprovalBridge(l2).handleToolApproval(
+            "send_sim_command",
+            {},
+        );
+        assert.equal(l2Result.behavior, "deny");
+        assert.deepEqual(l2.emitted.map((e) => e.type), [
+            "approval_request",
+            "phase",
+            "approval_resolved",
+        ]);
+
+        // L3 — full trust: no card, no request events, just an
+        // approval_auto record.
+        const l3 = new FakeDeps();
+        l3.level = 3;
+        const l3Result = await new ApprovalBridge(l3).handleToolApproval(
+            "send_sim_command",
+            {},
+        );
+        assert.equal(l3Result.behavior, "allow");
+        assert.deepEqual(l3.emitted.map((e) => e.type), ["approval_auto"]);
+    });
 
 test("manual confirmation fails closed without an approval controller", async () => {
     const deps = new FakeDeps();
@@ -134,4 +148,36 @@ test("manual confirmation fails closed without an approval controller", async ()
     const result = await bridge.handleToolApproval("get_airport_data", {});
     assert.equal(result.behavior, "deny");
     assert.match(result.message, /fail-closed/);
+});
+
+test("trusted reference reads auto-allow with a record card (no prompt)", async () => {
+    const savedDatarefs = process.env.FLIGHTSTUDIO_DATAREFS_PATH;
+    process.env.FLIGHTSTUDIO_DATAREFS_PATH =
+        "D:/X-Plane 12/Resources/plugins/DataRefs.txt";
+    try {
+        const deps = new FakeDeps();
+        deps.level = 1;
+        // No port wired — a manual card would fail closed; the trusted
+        // read must NOT need it.
+        deps.port = null;
+        const bridge = new ApprovalBridge(deps);
+        const result = await bridge.handleToolApproval("Read", {
+            path: String.raw`D:\X-Plane 12\Resources\plugins\DataRefs.txt`,
+        });
+        assert.equal(result.behavior, "allow");
+        // A record card, not an approval request.
+        assert.deepEqual(deps.emitted.map((e) => e.type), ["approval_auto"]);
+
+        // Any other file still asks the user (fail-closed without a port).
+        const other = await bridge.handleToolApproval("Read", {
+            path: "D:/secrets/passwords.txt",
+        });
+        assert.equal(other.behavior, "deny");
+    } finally {
+        if (savedDatarefs == null) {
+            delete process.env.FLIGHTSTUDIO_DATAREFS_PATH;
+        } else {
+            process.env.FLIGHTSTUDIO_DATAREFS_PATH = savedDatarefs;
+        }
+    }
 });

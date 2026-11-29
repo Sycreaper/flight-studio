@@ -81,6 +81,7 @@ class GatewayClient {
     String text, {
     String? conversationId,
     int? aiLevel,
+    String? context,
   }) async {
     Map<String, dynamic>? body;
     try {
@@ -90,6 +91,7 @@ class GatewayClient {
           'text': text,
           'conversationId': ?conversationId,
           'aiLevel': ?aiLevel,
+          'context': ?context,
         },
       );
       if (res.statusCode == 200) return null;

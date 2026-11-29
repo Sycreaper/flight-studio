@@ -159,10 +159,10 @@ class AppLocalizationsZh extends AppLocalizations {
   String get aiLevel1 => 'L1 · 数据自动';
 
   @override
-  String get aiLevel2 => 'L2 · 预留';
+  String get aiLevel2 => 'L2 · 可写入';
 
   @override
-  String get aiLevel3 => 'L3 · 预留';
+  String get aiLevel3 => 'L3 · 全放行';
 
   @override
   String get tabMapUnnamed => '地图';

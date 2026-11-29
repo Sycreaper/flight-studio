@@ -23,6 +23,7 @@ import {
     evaluateToolCall,
     grantedLevelFromEnv,
     isMcpQualified,
+    isTrustedReferenceRead,
     type SafetyLevel,
 } from "./safety_policy_guard.js";
 import {
@@ -128,6 +129,33 @@ export class ApprovalBridge {
             return {
                 behavior: "allow",
                 message: "skill usage — always allowed",
+            };
+        }
+        // Trusted reference reads (the official DataRefs.txt/Commands.txt
+        // the app injects): auto-allowed with a record card at EVERY
+        // level — the copilot must look names up instead of guessing, and
+        // a manual card per lookup would defeat that. EXACT path match
+        // only; every other file still asks the card.
+        if (isTrustedReferenceRead(toolName, toolInput)) {
+            log.info("approval", "trusted reference read:", toolName);
+            const conversationId = this.deps.activeConversationId();
+            this.audit(
+                toolName,
+                toolInput,
+                "auto-allowed",
+                granted,
+                "trusted reference catalog read",
+            );
+            this.deps.emit({
+                type: "approval_auto",
+                id: `auto_${Date.now()}_${++this.autoSeq}`,
+                tool: toolName,
+                input: toolInput,
+                ...(conversationId != null ? {conversationId} : {}),
+            });
+            return {
+                behavior: "allow",
+                message: "trusted reference catalog read — auto-allowed",
             };
         }
         // Auto-allowed data reads (L1+) still RECORD the call: an

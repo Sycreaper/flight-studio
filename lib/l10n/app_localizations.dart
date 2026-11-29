@@ -395,13 +395,13 @@ abstract class AppLocalizations {
   /// No description provided for @aiLevel2.
   ///
   /// In en, this message translates to:
-  /// **'L2 · Reserved'**
+  /// **'L2 · Writes allowed'**
   String get aiLevel2;
 
   /// No description provided for @aiLevel3.
   ///
   /// In en, this message translates to:
-  /// **'L3 · Reserved'**
+  /// **'L3 · Full trust'**
   String get aiLevel3;
 
   /// No description provided for @tabMapUnnamed.
