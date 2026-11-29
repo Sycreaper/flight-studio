@@ -2552,6 +2552,12 @@ abstract class AppLocalizations {
   /// **'X-Plane 12.1.1+ with its local Web API, or enable auto-connect in Settings → Simulator.'**
   String get aircraftNotConnectedHint;
 
+  /// No description provided for @aircraftWaitingForData.
+  ///
+  /// In en, this message translates to:
+  /// **'Simulator is loading — please wait'**
+  String get aircraftWaitingForData;
+
   /// No description provided for @aircraftOpenSettings.
   ///
   /// In en, this message translates to:

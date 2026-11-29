@@ -15,8 +15,11 @@ monitoring.
 > airport inspector), the local Agent Gateway, the BYOK copilot with
 > multi-conversation management, and a first set of read-only
 > FlightStudio Core MCP tools (airport dossier / charts / weather).
-> **X-Plane telemetry and simulator commands are NOT implemented yet**
-> (the connector is a skeleton), and remote monitoring, MSFS/P3D, the
+> **Live X-Plane 12 telemetry works** over the simulator's built-in
+> local Web API (12.1.1+): the aircraft marker on the map, the Aircraft
+> panel and the `get_sim_state` MCP tool. Simulator COMMANDS (and the
+> write tools gated behind them) are not implemented yet. Remote
+> monitoring, MSFS/P3D, the
 > plugin runtime and official binary releases are not yet available.
 > CI validates static analysis, unit/widget tests, gateway tests and
 > Windows/Android debug builds — not a real simulator connection.
@@ -43,7 +46,8 @@ from the roadmap.
 | FlightStudio Core MCP tools (airport dossier / charts / weather), L0–L3 approval cards | ✅ First batch (read-only) | Unit + stdio smoke tests |
 | ChartFox chart browser (browser login + inspector Charts tab) | 🧪 Experimental | Needs a ChartFox account; live API |
 | L2+ tools (app-state reads, writes, simulator commands) | 🚧 Planned | Ladder exists, no tools yet |
-| X-Plane UDP telemetry / FlyWithLua commands | 🚧 Planned | `XPlaneConnector` is a skeleton (`connect()` throws) |
+| X-Plane live telemetry (Web API) | ✅ Available | Map marker, Aircraft panel, `get_sim_state` MCP tool |
+| X-Plane command execution | 🚧 Planned | v2+ Command API pending |
 | Local A\* routing, SID/STAR/approach, export formats | 🚧 Planned | Roadmap Phase 3 |
 | Remote monitoring & mobile/web companions | 🚧 Planned | Roadmap Phase 5 |
 | MSFS / Prepar3D connectors | 🚧 Planned | Roadmap Phase 6 |
@@ -129,9 +133,10 @@ Depends on the X-Plane telemetry connector (roadmap Phase 4 / Sprint D).
 > throws `UnimplementedError` on `connect()`. The X-Plane steps further
 > below describe the *intended* setup.
 
-- **X-Plane 12** — native UDP telemetry plus command control via a bundled
-  [FlyWithLua](https://github.com/X-Friese/FlyWithLua) bridge script (pause,
-  autopilot, and any third-party aircraft command).
+- **X-Plane 12** — live telemetry over the simulator's built-in local
+  Web API (X-Plane 12.1.1+; REST probe + WebSocket dataref streaming).
+  Requires "allow incoming traffic" in the sim's Network settings.
+  Command execution is planned on the v2+ Command API.
 - **MSFS 2020 / 2024 & Prepar3D** — through a C++ bridge daemon wrapping the
   SimConnect SDK.
 - **FlyByWire A32NX MCDU** — remote control of the MCDU via SimBridge port
@@ -161,7 +166,7 @@ HarmonyOS NEXT are unverified targets, not advertised capabilities.
 
 | Simulator | Status | Connection |
 | --- | --- | --- |
-| X-Plane 12 | Planned (MVP target) | UDP telemetry + FlyWithLua commands |
+| X-Plane 12 | Available (12.1.1+) | Local Web API — REST + WebSocket dataref streaming |
 | MSFS 2020 / 2024 | Planned | C++ SimConnect bridge daemon |
 | Prepar3D v4 / v5 / v6 | Planned | SimConnect bridge daemon (shared) |
 
@@ -286,11 +291,12 @@ dart run build_runner build --delete-conflicting-outputs
 flutter run -d windows
 ```
 
-### Connect to X-Plane 12 — [Planned, does not work in this build]
+### Connect to X-Plane 12 — [Works in this build]
 
-> The telemetry connector is not implemented yet (`connect()` throws
-> `UnimplementedError`); the UI shows the integration as planned. The steps
-> below describe the intended setup for when it lands (roadmap Phase 4).
+> Live telemetry streams over X-Plane's built-in local Web API: map marker,
+> the Aircraft drawer and the `get_sim_state` MCP tool. The connection
+> auto-starts at launch (Settings → Simulator to disable) and the port is
+> configurable (default 8086).
 
 1. Install the [FlyWithLua NG Plus](https://forums.x-plane.org) plugin into
    `<X-Plane>/Resources/plugins/`.

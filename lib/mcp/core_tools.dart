@@ -4,8 +4,10 @@ import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:sqlite3/sqlite3.dart';
 
+import '../core/units/conversions.dart';
 import '../data/navdata/airport_details.dart';
 import '../data/weather/weather_service.dart';
+import '../sim/xplane/xplane_api_versions.dart';
 import 'audit_log.dart';
 
 /// FlightStudio safety ladder — how much of the app an AI tool may touch.
@@ -326,8 +328,13 @@ class CoreToolServer {
   // (default 8086).
 
   /// Session-scoped dataref ids resolved from names (stable within one
-  /// X-Plane run).
-  static Map<String, int>? _simStateIds;
+  /// X-Plane run; cleared when a read hits an invalid id — the sim
+  /// restarted). INSTANCE-scoped (the server is one process, but tests
+  /// construct multiple servers; a static would leak across them).
+  Map<String, int>? _simStateIds;
+
+  /// API version negotiated for the sim (null = re-probe next call).
+  String? _simApiVersion;
 
   static const _simStateNames = <String, String>{
     'lat': 'sim/flightmodel/position/latitude',
@@ -336,8 +343,8 @@ class CoreToolServer {
     'aglFt': 'sim/cockpit2/gauges/indicators/radio_altimeter_height_ft_pilot',
     'gsMs': 'sim/flightmodel/position/groundspeed',
     'iasKt': 'sim/flightmodel/position/indicated_airspeed',
-    'tasKt': 'sim/flightmodel/position/true_airspeed',
-    'vsFpm': 'sim/flightmodel/position/vh_ind',
+    'tasMs': 'sim/flightmodel/position/true_airspeed',
+    'vsFpm': 'sim/flightmodel/position/vh_ind_fpm',
     'hdgTrue': 'sim/flightmodel/position/psi',
     'hdgMag': 'sim/cockpit2/gauges/indicators/heading_AHARS_deg_mag_pilot',
     'pitch': 'sim/flightmodel/position/theta',
@@ -358,34 +365,78 @@ class CoreToolServer {
       int.tryParse(Platform.environment['FLIGHTSTUDIO_XPLANE_PORT'] ?? '') ??
       8086;
 
-  Future<String> _getSimState(Map<String, dynamic> args) async {
-    final port = _simPort;
-    final base = 'http://127.0.0.1:$port';
-    // Probe — a clean refusal text beats a stack of timeouts downstream.
+  /// Probes and negotiates the API version (capabilities → v1 fallback),
+  /// caching it for the server's lifetime. Distinct failure texts so the
+  /// model can tell the user WHAT is wrong. Returns the REST base
+  /// (`http://127.0.0.1:{port}/api/{version}`) or null with [reason]
+  /// holding the human-readable failure.
+  Future<(String?, String?)> _probeSimApi(String host) async {
+    Map<String, dynamic>? capabilities;
     try {
-      await _simRest.get<Map<String, dynamic>>('$base/api/capabilities');
-    } on Exception {
-      return 'X-Plane Web API unreachable on 127.0.0.1:$port. The simulator '
-          'must be running (X-Plane 12.1.1+) with incoming traffic allowed '
-          '(Settings → Network).';
+      final res = await _simRest.get<Map<String, dynamic>>(
+        '$host/api/capabilities',
+      );
+      capabilities = res.data;
+    } on DioException catch (e) {
+      if (e.response?.statusCode == 403) {
+        return (null, 'X-Plane refuses incoming API traffic — allow it in '
+            'the simulator (Settings → Network).');
+      }
+      if (e.response?.statusCode == 404) {
+        // Pre-12.1.4 server — confirm v1.
+        try {
+          await _simRest.get('$host/api/v1/datarefs/count');
+          capabilities = null;
+        } on Exception {
+          return (null, 'X-Plane Web API unreachable on $host. The '
+              'simulator must be running (X-Plane 12.1.1+).');
+        }
+      } else {
+        return (null, 'X-Plane Web API unreachable on $host. The simulator '
+            'must be running (X-Plane 12.1.1+).');
+      }
+    }
+    final negotiation = negotiateApiVersion(capabilities);
+    if (negotiation is ApiTooOld) {
+      return (null, 'X-Plane is older than 12.1.1 — the local Web API is '
+          'not available.');
+    }
+    _simApiVersion = negotiation.version;
+    return ('$host/api/${negotiation.version}', null);
+  }
+
+  Future<String> _getSimState(Map<String, dynamic> args) async {
+    final host = 'http://127.0.0.1:$_simPort';
+    var base = _simApiVersion == null ? null : '$host/api/$_simApiVersion';
+    if (base == null) {
+      final (probedBase, reason) = await _probeSimApi(host);
+      if (probedBase == null) return reason!;
+      base = probedBase;
     }
     try {
-      _simStateIds ??= await _resolveSimDatarefs(base);
-      final ids = _simStateIds!;
+      var ids = _simStateIds;
+      if (ids == null) {
+        ids = await _resolveSimDatarefs(base);
+        // Cache ONLY a non-empty resolution: before the first flight load
+        // no datarefs exist, and caching the empty result would freeze
+        // the tool at "no flight" forever.
+        if (ids.isNotEmpty) _simStateIds = ids;
+      }
       final values = <String, num>{};
       for (final entry in ids.entries) {
-        final res = await _simRest.get<dynamic>(
-          '$base/api/v3/datarefs/${entry.value}/value',
-        );
-        final data = res.data is Map ? (res.data as Map)['data'] : res.data;
-        if (data is num) {
-          values[entry.key] = data;
-        } else if (data is List && data.isNotEmpty && data.first is num) {
-          values[entry.key] = data.first as num;
-        }
+        final data = await _readDataref(base, entry.value);
+        if (data != null) values[entry.key] = data;
       }
       if (!values.containsKey('lat') || !values.containsKey('lon')) {
-        return 'No flight loaded in X-Plane (no position datarefs yet).';
+        // Either no flight is loaded OR every id died (sim restarted).
+        if (ids.isNotEmpty && _simStateIds != null) {
+          // Ids were cached but read back nothing — re-resolve once: the
+          // session ids are invalid after a sim restart.
+          _simStateIds = null;
+          return await _getSimState(args);
+        }
+        return 'No flight loaded in X-Plane yet — datarefs appear once a '
+            'flight starts. Ask the user to load a flight.';
       }
       double? v(String k) => values[k]?.toDouble();
       String fmt(String k, String unit, {int digits = 1}) =>
@@ -395,11 +446,15 @@ class CoreToolServer {
       b.writeln();
       b.writeln('- Position: ${v('lat')!.toStringAsFixed(4)}, '
           '${v('lon')!.toStringAsFixed(4)}');
-      b.writeln('- Altitude: ${fmt('elevM', ' ft MSL', digits: 0)}'
+      // elevM is metres MSL (DataRefs.txt) → ft; gsMs/tasMs are m/s → kt;
+      // vsFpm (vh_ind_fpm) is native fpm; ias/ap are already kias/feet.
+      b.writeln('- Altitude: '
+          '${v('elevM') == null ? '—' : '${mToFt(v('elevM')!).round()} ft MSL'}'
           ' · ${fmt('aglFt', ' ft AGL', digits: 0)}');
       b.writeln('- Speeds: IAS ${fmt('iasKt', ' kt')} · TAS '
-          '${fmt('tasKt', ' kt')} · GS '
-          '${v('gsMs') == null ? '—' : '${(v('gsMs')! * 1.94384).toStringAsFixed(1)} kt'}'
+          '${v('tasMs') == null ? '—' : '${msToKt(v('tasMs')!).toStringAsFixed(1)} kt'}'
+          ' · GS '
+          '${v('gsMs') == null ? '—' : '${msToKt(v('gsMs')!).toStringAsFixed(1)} kt'}'
           ' · VS ${fmt('vsFpm', ' fpm', digits: 0)}');
       b.writeln('- Heading: true ${fmt('hdgTrue', '°')} · magnetic '
           '${fmt('hdgMag', '°')}');
@@ -410,18 +465,41 @@ class CoreToolServer {
           '${fmt('apHdg', '°')} · spd ${fmt('apSpdKt', ' kt')}');
       return b.toString().trim();
     } on Exception catch (e) {
+      // The negotiated version/base may have gone stale (sim restarted) —
+      // drop both caches so the next call re-probes.
+      _simStateIds = null;
+      _simApiVersion = null;
       return 'Sim state read failed: $e';
     }
   }
 
+  /// Reads one dataref value; null on 404 (invalid id after a sim
+  /// restart) so the caller can re-resolve.
+  static Future<num?> _readDataref(String base, int id) async {
+    try {
+      final res = await _simRest.get<dynamic>(
+        '$base/datarefs/$id/value',
+      );
+      final data = res.data is Map ? (res.data as Map)['data'] : res.data;
+      if (data is num) return data;
+      if (data is List && data.isNotEmpty && data.first is num) {
+        return data.first as num;
+      }
+      return null;
+    } on DioException catch (e) {
+      if (e.response?.statusCode == 404) return null;
+      rethrow;
+    }
+  }
+
   /// Resolves the sim-state dataref names to session ids (one REST query
-  /// per name; unresolved names are skipped — aircraft dataref sets vary).
+  /// per name; 404 = unknown on this aircraft — skipped silently).
   static Future<Map<String, int>> _resolveSimDatarefs(String base) async {
     final out = <String, int>{};
     for (final entry in _simStateNames.entries) {
       try {
         final res = await _simRest.get<Map<String, dynamic>>(
-          '$base/api/v3/datarefs',
+          '$base/datarefs',
           queryParameters: {
             'filter[name]': entry.value,
             'fields': 'id,name',
@@ -436,8 +514,9 @@ class CoreToolServer {
             break;
           }
         }
-      } on Exception {
-        // Unresolved on this aircraft — skip.
+      } on DioException catch (e) {
+        if (e.response?.statusCode == 404) continue; // Not this aircraft.
+        rethrow; // Transport failure — caller handles.
       }
     }
     return out;

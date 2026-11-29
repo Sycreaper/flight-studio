@@ -30,10 +30,18 @@ class AircraftPanel extends StatelessWidget {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            _StatusHeader(state: service.state, error: service.error),
+            // The status strip only shows while NOT streaming live data —
+            // the numbers themselves prove the link is up.
+            if (telemetry == null)
+              _StatusHeader(state: service.state, error: service.error),
             Expanded(
               child: telemetry == null
-                  ? _EmptyState(l10n: l10n, colors: colors)
+                  ? (service.state == SimConnectionState.connected
+                      // Connected but no position fix yet — the sim is at
+                      // the main menu / loading the first flight. This is
+                      // NOT "simulator not running".
+                      ? _WaitingState(l10n: l10n, colors: colors)
+                      : _EmptyState(l10n: l10n, colors: colors))
                   : SingleChildScrollView(
                       padding: const EdgeInsets.fromLTRB(14, 4, 14, 16),
                       child: Column(
@@ -189,6 +197,42 @@ class _StatusHeader extends StatelessWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _WaitingState extends StatelessWidget {
+  const _WaitingState({required this.l10n, required this.colors});
+
+  final AppLocalizations l10n;
+  final AppColors colors;
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(
+              width: 26,
+              height: 26,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              l10n.aircraftWaitingForData,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: colors.textSecondary,
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

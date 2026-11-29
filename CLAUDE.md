@@ -34,6 +34,26 @@ npm run start:dev               # tsx watch (dev gateway on 127.0.0.1:8787)
 
 CI (`.github/workflows/ci.yml`) runs flutter analyze+test, gateway build+test, and Windows/Android debug builds.
 
+## Reference library (docs/)
+
+`docs/x-plane/` holds the official X-Plane file-format and API specifications, clipped verbatim from developer.x-plane.com — read (or Grep) these instead of guessing formats or re-deriving from memory:
+
+| File | What to use it for |
+| --- | --- |
+| `X-Plane local Web API.md` | THE authority for the simulator link: REST/WS endpoints, error codes, dataref/command schemas, the v1/v2/v3 capability matrix, subscription semantics ("only changed values are pushed"). The connector (`lib/sim/xplane/`) and the `get_sim_state` MCP tool must match this doc. |
+| `Airport Data (apt.dat) 12.00 File Format Specification.md` (+ the 11.00 edition) | Row codes for the navdata import (`lib/core/parsing/apt_dat_parser.dart`): headers 1/16/17, runway 100/101, frequencies 50–56, metadata 1302. Use 12.00 for new work; 11.00 documents legacy rows still present in real installs. |
+| `Navdata in X-Plane 11 and 12.md` | How the navdata files fit together (single dataset, referential integrity, scenery_packs precedence semantics, the 11.50/12 spec split) — the design rationale behind `NavdataImporter`'s import order and the scenery-packs plan. |
+| `Weather Datarefs in X-Plane 12.md` | The CURRENT weather dataref tree (`sim/weather/aircraft/` + `sim/weather/region/`), array-handling rules, and the deprecation of the old `sim/aircraft/` weather refs — consult before touching weather features. |
+| `Weather Radar Data.md` | The UDP RADR protocol for weather radar rendering (roadmap material; not wired into the app). |
+| `Flightplan files - v11 .fms file format.md` | The .fms flight-plan export format (Output/FMS Plans) — for the planned route export feature. |
+| `Astronomical data (astro.dat) File Format Specification.md` | Star catalog format (roadmap; sun/moon rendering). |
+| `lights.txt File Format.md` | Scenery light definitions — relevant to future airport-visualization work. |
+| `Aircraft VR Configuration (_vrconfig.txt) File Format Specification.md` | Per-aircraft VR hotspot config — reference only, no feature planned. |
+| `Joystick Configuration (.joy) File Specification.md` | Joystick image maps/defaults — reference only, no feature planned. |
+| `Resources for Data Designers.md` | Data-authoring ecosystem pointers (WED, Aviation Formulary, real-world data sources) — background for navdata tooling decisions. |
+
+`docs/maintainers/` holds the BYOK postmortem (`byok-debugging.md`) — the nine-bug debugging history behind `provider_push.ts`; read it before changing the provider-push path.
+
 ## Architecture
 
 Two codebases in one repo:
@@ -63,4 +83,4 @@ Gateway invariants worth knowing before editing:
 
 ## Status caveat
 
-Pre-alpha: X-Plane telemetry and simulator commands are NOT implemented (the connector is a skeleton); MCP write tools (`set_com_frequency`, `send_sim_command`) are registered but not implemented. Keep README/docs honest about this — the project treats "honest docs" as a feature (see commit 6710873).
+Pre-alpha: X-Plane **telemetry works** over the sim's local Web API (12.1.1+; map marker, Aircraft panel, `get_sim_state` MCP tool) — version-negotiated (v1 fallback for 12.1.1, no capabilities endpoint), with in-flight-load dataref rediscovery and stale-value protection on sim exit. Simulator **commands** are NOT implemented (`sendCommand` returns false); MCP write tools (`set_com_frequency`, `send_sim_command`) are registered but not implemented. Keep README/docs honest — the project treats "honest docs" as a feature (see commit 6710873).

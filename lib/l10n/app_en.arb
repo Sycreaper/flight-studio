@@ -447,6 +447,7 @@
   "aircraftPanelTitle": "Aircraft",
   "aircraftNotConnected": "No simulator connected",
   "aircraftNotConnectedHint": "X-Plane 12.1.1+ with its local Web API, or enable auto-connect in Settings → Simulator.",
+  "aircraftWaitingForData": "Simulator is loading — please wait",
   "aircraftOpenSettings": "Open settings",
   "aircraftGroupName": "Aircraft",
   "aircraftGroupPosition": "Position",

@@ -10,7 +10,7 @@ import 'dart:math' as math;
 /// - **Weight**: kilograms (`kg`) as canonical; `lb`.
 /// - **Fuel**: same as weight — `kg` canonical, `lb`, plus `L` / `gal` at jet-A density.
 
-// ── Altitude ────────────────────────────────────────────────────────────────
+// ── Altitude ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 /// Feet to metres.
 double ftToM(double ft) => ft * 0.3048;
@@ -82,6 +82,12 @@ double kgToGal(double kg) => kgToLitres(kg) / 3.785411784;
 
 /// US gallons of fuel to kilograms.
 double galToKg(double gal) => litresToKg(gal * 3.785411784);
+
+/// Metres per second to knots (X-Plane TAS/groundspeed datarefs are m/s).
+double msToKt(double ms) => ms * 1.9438444924;
+
+/// Metres per second to feet per minute (X-Plane `vh_ind` is m/s).
+double msToFpm(double ms) => ms * 196.8503937;
 
 // ── Temperature (ISA) ──────────────────────────────────────────────────────
 

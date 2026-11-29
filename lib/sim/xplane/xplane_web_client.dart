@@ -5,18 +5,32 @@ import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
+import 'xplane_api_versions.dart';
+
 /// Transport seam over X-Plane 12's local Web API (v12.1.1+):
 /// REST for capabilities/dataref-name resolution, WebSocket for streaming
 /// dataref values at ~10 Hz. An abstract [XPlaneTransport] keeps the
 /// connector testable against fakes; [XPlaneWebClient] is the real one.
 ///
 /// Dataref ids are session-scoped (they change across X-Plane restarts),
-/// so names are resolved per connection and cached on the transport.
+/// so names are resolved per connection and cached on the connector.
+///
+/// Disconnection semantics: when the sim exits (or the socket drops), the
+/// [updates] stream is closed with an error — the connector turns that
+/// into an error state instead of silently showing stale values.
 abstract class XPlaneTransport {
-  /// Probes `/api/capabilities`; returns the X-Plane version string
-  /// (e.g. "12.4.0") or throws when the server is unreachable / the API
-  /// is disabled (HTTP 403).
+  /// Probes the server and negotiates the API version (see
+  /// [negotiateApiVersion]); returns the X-Plane version string (e.g.
+  /// "12.4.0") or throws when the server is unreachable / the API is
+  /// disabled (HTTP 403) / too old (pre-12.1.1).
   Future<String> probe();
+
+  /// The version prefix negotiated by [probe] (e.g. 'v1', 'v3'); 'v1'
+  /// before probe has run. REST paths and the WebSocket URL derive from it.
+  String get negotiatedVersion;
+
+  /// Whether the negotiated version supports command execution (v2+).
+  bool get supportsCommands;
 
   /// Resolves dataref NAMES to session ids; unknown names are omitted
   /// from the result.
@@ -26,7 +40,8 @@ abstract class XPlaneTransport {
   Future<void> subscribe(Iterable<int> ids);
 
   /// Broadcast stream of update batches: dataref id → current value
-  /// (only changed values are pushed by the sim).
+  /// (only changed values are pushed by the sim). Closes with an error
+  /// when the connection drops.
   Stream<Map<int, dynamic>> get updates;
 
   /// Closes the transport (socket + pending state).
@@ -34,7 +49,7 @@ abstract class XPlaneTransport {
 }
 
 /// Real transport: REST via dio, streaming via a WebSocket to
-/// `ws://127.0.0.1:{port}/api/v3`.
+/// `ws://127.0.0.1:{port}/api/{version}`.
 class XPlaneWebClient implements XPlaneTransport {
   XPlaneWebClient({required this.port});
 
@@ -50,20 +65,26 @@ class XPlaneWebClient implements XPlaneTransport {
   final _updates = StreamController<Map<int, dynamic>>.broadcast();
 
   @override
+  String negotiatedVersion = 'v1';
+
+  @override
+  bool get supportsCommands => negotiatedVersion != 'v1';
+
+  @override
   Stream<Map<int, dynamic>> get updates => _updates.stream;
 
   bool get isOpen => _socket != null;
 
+  String get _base => 'http://127.0.0.1:$port/api/$negotiatedVersion';
+
   @override
- Future<String> probe() async {
+  Future<String> probe() async {
+    Map<String, dynamic>? capabilities;
     try {
       final res = await _dio.get<Map<String, dynamic>>(
         'http://127.0.0.1:$port/api/capabilities',
       );
-      final data = res.data;
-      final version = data?['x-plane']?['version'];
-      if (version is String && version.isNotEmpty) return version;
-      throw Exception('capabilities response missing x-plane version');
+      capabilities = res.data;
     } on DioException catch (e) {
       if (e.response?.statusCode == 403) {
         throw Exception(
@@ -71,7 +92,41 @@ class XPlaneWebClient implements XPlaneTransport {
           '(Settings → Network → allow incoming traffic)',
         );
       }
-      throw Exception('X-Plane Web API unreachable on port $port');
+      if (e.response?.statusCode == 404) {
+        // No capabilities endpoint — pre-12.1.4 server. Confirm it is at
+        // least a 12.1.1 (v1) server via the v1 dataref count.
+        final v1Alive = await _probeV1();
+        if (!v1Alive) {
+          throw Exception('X-Plane Web API unreachable on port $port');
+        }
+        capabilities = null;
+      } else {
+        throw Exception('X-Plane Web API unreachable on port $port');
+      }
+    }
+    final negotiation = negotiateApiVersion(capabilities);
+    if (negotiation is ApiTooOld) {
+      throw Exception(
+        'X-Plane is older than 12.1.1 — the local Web API is not available',
+      );
+    }
+    negotiatedVersion = negotiation.version;
+    final version = capabilities?['x-plane']?['version'];
+    return version is String && version.isNotEmpty
+        ? version
+        : 'X-Plane 12.1.1+';
+  }
+
+  /// v1 fallback probe: the pre-12.1.4 servers still answer
+  /// `GET /api/v1/datarefs/count` (0 before the first flight loads).
+  Future<bool> _probeV1() async {
+    try {
+      final res = await _dio.get<Map<String, dynamic>>(
+        'http://127.0.0.1:$port/api/v1/datarefs/count',
+      );
+      return res.statusCode == 200;
+    } on Exception {
+      return false;
     }
   }
 
@@ -79,7 +134,7 @@ class XPlaneWebClient implements XPlaneTransport {
   Future<void> _ensureSocket() async {
     if (_socket != null) return;
     final channel = WebSocketChannel.connect(
-      Uri.parse('ws://127.0.0.1:$port/api/v3'),
+      Uri.parse('ws://127.0.0.1:$port/api/$negotiatedVersion'),
     );
     await channel.ready.timeout(const Duration(seconds: 4));
     _socket = channel;
@@ -130,6 +185,10 @@ class XPlaneWebClient implements XPlaneTransport {
     }
     _socket = null;
     _sink = null;
+    // Surface the drop to listeners: the sim exited (or the socket died).
+    if (!_updates.isClosed) {
+      _updates.addError(Exception('simulator connection lost'));
+    }
   }
 
   Future<void> _send(
@@ -153,7 +212,7 @@ class XPlaneWebClient implements XPlaneTransport {
     for (final name in names) {
       try {
         final res = await _dio.get<Map<String, dynamic>>(
-          'http://127.0.0.1:$port/api/v3/datarefs',
+          '$_base/datarefs',
           queryParameters: {'filter[name]': name, 'fields': 'id,name'},
         );
         final list = res.data?['data'];
@@ -165,8 +224,14 @@ class XPlaneWebClient implements XPlaneTransport {
             break;
           }
         }
-      } on DioException {
-        // Name unknown to this aircraft/session — leave it unresolved.
+      } on DioException catch (e) {
+        // 404 = the name doesn't exist for this aircraft/session — the
+        // normal "unsupported on this aircraft" path, skip silently.
+        // Anything else (connection refused, timeout — the sim went away
+        // mid-resolve) propagates so the caller's error handling runs.
+        if (e.response?.statusCode != 404) {
+          rethrow;
+        }
       }
     }
     return out;
@@ -181,13 +246,14 @@ class XPlaneWebClient implements XPlaneTransport {
 
   @override
   Future<void> dispose() async {
-    _onClosed();
-    await _updates.close();
+    _socket = null;
+    _sink = null;
     try {
       await _sink?.close();
     } on Exception {
       // Already gone.
     }
+    await _updates.close();
   }
 }
 
@@ -195,17 +261,32 @@ class XPlaneWebClient implements XPlaneTransport {
 /// sink to push update batches from the test body.
 @visibleForTesting
 class FakeXPlaneTransport implements XPlaneTransport {
-  FakeXPlaneTransport({this.version = '12.4.0', this.known = const {}});
+  FakeXPlaneTransport({
+    this.version = '12.4.0',
+    this.known = const {},
+    this.apiVersion = 'v3',
+  });
 
   String version;
   Map<String, int> known;
+  final String apiVersion;
   final List<int> subscribed = [];
   final _updates = StreamController<Map<int, dynamic>>.broadcast();
 
   void emit(Map<int, dynamic> batch) => _updates.add(batch);
 
+  /// Simulates the sim exiting: closes the update stream with an error,
+  /// exactly like the real client's socket onDone path.
+  void dropConnection() => _updates.addError(Exception('simulator connection lost'));
+
   @override
   Future<String> probe() async => version;
+
+  @override
+  String get negotiatedVersion => apiVersion;
+
+  @override
+  bool get supportsCommands => apiVersion != 'v1';
 
   @override
   Future<Map<String, int>> resolve(Set<String> names) async => {

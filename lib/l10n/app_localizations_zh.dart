@@ -1260,6 +1260,9 @@ class AppLocalizationsZh extends AppLocalizations {
       '需要 X-Plane 12.1.1+ 并开启本地 Web API；或在 设置 → 模拟器 中开启自动连接。';
 
   @override
+  String get aircraftWaitingForData => '模拟器正在加载，请耐心等待';
+
+  @override
   String get aircraftOpenSettings => '打开设置';
 
   @override

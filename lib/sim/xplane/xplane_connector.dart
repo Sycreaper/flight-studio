@@ -1,17 +1,20 @@
 import 'dart:async';
 
+import '../../core/units/conversions.dart';
 import '../../data/settings/simulator_install.dart';
 import '../simulator_connector.dart';
 import 'xplane_web_client.dart';
 
 /// X-Plane 12 connector over the local Web API (v12.1.1+): REST probes
-/// the built-in server and resolves dataref names to session ids, the
-/// WebSocket streams value updates (~10 Hz) which are merged into
-/// [SimTelemetry] snapshots.
+/// the built-in server (negotiating the API version) and resolves
+/// dataref names to session ids, the WebSocket streams value updates
+/// (~10 Hz) which are merged into [SimTelemetry] snapshots.
 ///
 /// Dataref names follow X-Plane's public flightmodel/cockpit2 paths; any
 /// name an aircraft does not expose simply stays unresolved and renders
 /// as "—" downstream — resolution failures never fail the connection.
+/// When the sim exits mid-session the update stream closes with an error
+/// and the connector flips to [SimConnectionState.error].
 class XPlaneConnector extends SimulatorConnector {
   XPlaneConnector({XPlaneTransport? initialTransport, this.webApiPort = 8086})
       : _transport = initialTransport;
@@ -23,8 +26,8 @@ class XPlaneConnector extends SimulatorConnector {
   StreamSubscription<Map<int, dynamic>>? _sub;
   final _values = <int, num>{};
 
-  String? _aircraftName;
   String? _xplaneVersion;
+  Timer? _discoveryTimer;
 
   final _telemetry =
       StreamController<SimTelemetry>.broadcast(sync: false);
@@ -45,6 +48,11 @@ class XPlaneConnector extends SimulatorConnector {
   /// The X-Plane version reported by the probe (after connect).
   String? get xplaneVersion => _xplaneVersion;
 
+  /// Whether a position fix has arrived yet (false while the sim shows
+  /// the main menu / loads the first flight — datarefs don't exist
+  /// until then).
+  bool get hasPositionFix => _values[_ids[_dLat]] != null;
+
   // ── Dataref manifest ─────────────────────────────────────────────────────
   // Session ids are looked up by name after connect; names missing from
   // this aircraft's dataref set map to null telemetry fields.
@@ -56,8 +64,9 @@ class XPlaneConnector extends SimulatorConnector {
       'sim/cockpit2/gauges/indicators/radio_altimeter_height_ft_pilot';
   static const _dGsMs = 'sim/flightmodel/position/groundspeed';
   static const _dIasKt = 'sim/flightmodel/position/indicated_airspeed';
-  static const _dTasKt = 'sim/flightmodel/position/true_airspeed';
-  static const _dVsFpm = 'sim/flightmodel/position/vh_ind';
+  static const _dTasMs = 'sim/flightmodel/position/true_airspeed';
+  // Native fpm variant — skips the m/s conversion entirely.
+  static const _dVsFpm = 'sim/flightmodel/position/vh_ind_fpm';
   static const _dHeadingTrue = 'sim/flightmodel/position/psi';
   static const _dHeadingMag =
       'sim/cockpit2/gauges/indicators/heading_AHARS_deg_mag_pilot';
@@ -71,7 +80,7 @@ class XPlaneConnector extends SimulatorConnector {
   static const _dAircraft = 'sim/aircraft/viewer/acfname';
 
   static const _manifest = <String>{
-    _dLat, _dLon, _dElevM, _dAglFt, _dGsMs, _dIasKt, _dTasKt, _dVsFpm,
+    _dLat, _dLon, _dElevM, _dAglFt, _dGsMs, _dIasKt, _dTasMs, _dVsFpm,
     _dHeadingTrue, _dHeadingMag, _dRoll, _dPitch,
     _dApServos, _dApAltFt, _dApHeading, _dApSpeedKt, _dApVsFpm, _dAircraft,
   };
@@ -92,8 +101,13 @@ class XPlaneConnector extends SimulatorConnector {
       _xplaneVersion = await transport.probe();
       _ids = await transport.resolve(_manifest);
       await transport.subscribe(_ids.values);
-      _sub = transport.updates.listen(_apply, onError: (_) => _fail());
+      _sub = transport.updates.listen(
+        _apply,
+        onError: (Object _) => _onConnectionLost(),
+        onDone: _onConnectionLost,
+      );
       _state = SimConnectionState.connected;
+      _scheduleRediscovery();
     } on Exception {
       await transport.dispose();
       _transport = null;
@@ -102,7 +116,43 @@ class XPlaneConnector extends SimulatorConnector {
     }
   }
 
-  void _fail() {
+  /// Re-resolves the manifest while the position datarefs are missing —
+  /// the official docs note that no datarefs exist until the first
+  /// flight is loaded, so a connect at the main menu resolves nothing
+  /// and must keep retrying (backoff capped at 15 s) until a flight
+  /// loads. Stops as soon as lat/lon resolve.
+  void _scheduleRediscovery() {
+    if (hasPositionFix || _state != SimConnectionState.connected) return;
+    _discoveryTimer?.cancel();
+    var delay = const Duration(seconds: 4);
+    _discoveryTimer = Timer(delay, () async {
+      if (_state != SimConnectionState.connected) return;
+      if (hasPositionFix) return;
+      try {
+        final merged = await _transport!.resolve(_manifest);
+        if (merged.isNotEmpty) {
+          // Merge: a flight load adds ids without dropping resolved ones.
+          _ids = {..._ids, ...merged};
+          await _transport!.subscribe(merged.values);
+        }
+      } on Exception {
+        // Transport died mid-rediscovery — the stream error handler takes
+        // over the state.
+      }
+      if (!hasPositionFix && _state == SimConnectionState.connected) {
+        delay = delay * 2;
+        if (delay > const Duration(seconds: 15)) {
+          delay = const Duration(seconds: 15);
+        }
+        _scheduleRediscovery();
+      }
+    });
+  }
+
+  void _onConnectionLost() {
+    if (_state == SimConnectionState.disconnected) return;
+    _discoveryTimer?.cancel();
+    _discoveryTimer = null;
     _state = SimConnectionState.error;
   }
 
@@ -132,13 +182,15 @@ class XPlaneConnector extends SimulatorConnector {
       SimTelemetry(
         latitude: lat.toDouble(),
         longitude: lon.toDouble(),
-        // elevation is metres MSL → feet.
-        altitudeFt: (opt(_dElevM) ?? 0) * 3.28084,
+        // elevation is metres MSL → feet (DataRefs.txt: double, meters).
+        altitudeFt: mToFt(opt(_dElevM) ?? 0),
         altitudeAglFt: opt(_dAglFt),
-        // groundspeed is m/s → knots.
-        groundSpeedKt: opt(_dGsMs) == null ? null : opt(_dGsMs)! * 1.94384,
-        indicatedAirspeedKt: opt(_dIasKt),
-        trueAirspeedKt: opt(_dTasKt),
+        // groundspeed is m/s → knots (DataRefs.txt: float, m/s).
+        groundSpeedKt: opt(_dGsMs) == null ? null : msToKt(opt(_dGsMs)!),
+        indicatedAirspeedKt: opt(_dIasKt), // kias already
+        // true_airspeed is m/s → knots (DataRefs.txt: float, m/s).
+        trueAirspeedKt: opt(_dTasMs) == null ? null : msToKt(opt(_dTasMs)!),
+        // vh_ind_fpm is native fpm — no conversion.
         verticalSpeedFpm: opt(_dVsFpm),
         headingDeg: opt(_dHeadingTrue),
         headingMagDeg: opt(_dHeadingMag),
@@ -149,7 +201,7 @@ class XPlaneConnector extends SimulatorConnector {
         apHeadingDeg: opt(_dApHeading),
         apSpeedKt: opt(_dApSpeedKt),
         apVerticalSpeedFpm: opt(_dApVsFpm),
-        aircraftName: _aircraftName,
+        aircraftName: null, // String dataref — not streamed numerically.
         timestamp: DateTime.now(),
       ),
     );
@@ -157,6 +209,8 @@ class XPlaneConnector extends SimulatorConnector {
 
   @override
   Future<void> disconnect() async {
+    _discoveryTimer?.cancel();
+    _discoveryTimer = null;
     await _sub?.cancel();
     _sub = null;
     await _transport?.dispose();
@@ -168,8 +222,8 @@ class XPlaneConnector extends SimulatorConnector {
 
   @override
   Future<bool> sendCommand(String command) async {
-    // Command activation lands with Phase 2 (REST /command/{id}/activate);
-    // the audit-gated MCP write tools route through it.
+    // Command activation is deliberately not implemented yet (needs the
+    // v2+ Command API); the audit-gated MCP write tools stay disabled.
     return false;
   }
 }

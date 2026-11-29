@@ -24,7 +24,7 @@ void main() {
       'sim/flightmodel/position/longitude': 102,
       'sim/flightmodel/position/elevation': 103,
       'sim/flightmodel/position/groundspeed': 104,
-      'sim/flightmodel/position/vh_ind': 105,
+      'sim/flightmodel/position/vh_ind_fpm': 105,
       'sim/flightmodel/position/psi': 106,
       'sim/cockpit2/autopilot/servos_on': 107,
       'sim/cockpit2/autopilot/altitude_dial_ft': 108,
@@ -119,6 +119,24 @@ void main() {
     expect(received, isEmpty);
 
     await sub.cancel();
+    await connector.disconnect();
+  });
+
+  test('a transport drop flips the connector to error', () async {
+    final known = {
+      'sim/flightmodel/position/latitude': 101,
+      'sim/flightmodel/position/longitude': 102,
+    };
+    final transport = FakeXPlaneTransport(known: known);
+    final connector = XPlaneConnector(initialTransport: transport);
+    await connector.connect(_install());
+    expect(connector.state, SimConnectionState.connected);
+
+    // The sim exits — the update stream closes with an error.
+    transport.dropConnection();
+    await Future<void>.delayed(Duration.zero);
+    expect(connector.state, SimConnectionState.error);
+
     await connector.disconnect();
   });
 

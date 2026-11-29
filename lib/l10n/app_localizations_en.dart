@@ -1276,6 +1276,9 @@ class AppLocalizationsEn extends AppLocalizations {
       'X-Plane 12.1.1+ with its local Web API, or enable auto-connect in Settings → Simulator.';
 
   @override
+  String get aircraftWaitingForData => 'Simulator is loading — please wait';
+
+  @override
   String get aircraftOpenSettings => 'Open settings';
 
   @override

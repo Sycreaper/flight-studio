@@ -3,6 +3,7 @@ import 'dart:io' show Platform;
 
 import 'package:flutter/foundation.dart';
 
+import '../core/logging/app_log.dart';
 import '../data/settings/settings_controller.dart';
 import '../data/settings/simulator_install.dart';
 import 'simulator_connector.dart';
@@ -69,19 +70,41 @@ class SimConnectionService extends ChangeNotifier {
     _error = null;
     _state = SimConnectionState.connecting;
     notifyListeners();
+    AppLog.i('sim-link', 'connecting ${install.type.name} '
+        'port=${settings.value.xplaneWebApiPort}');
     try {
       await connector!.connect(install);
       _xplaneVersion =
           connector is XPlaneConnector ? connector.xplaneVersion : null;
       _state = SimConnectionState.connected;
-      _sub = connector.telemetry.listen(_onTelemetry);
+      AppLog.i('sim-link', 'connected (X-Plane $_xplaneVersion)');
+      _sub = connector.telemetry.listen(
+        _onTelemetry,
+        onError: (Object _) => _onLinkLost(),
+        onDone: _onLinkLost,
+      );
     } on Exception catch (e) {
       _error = e.message;
       _state = SimConnectionState.error;
+      AppLog.w('sim-link', 'connect failed: $_error');
       await connector?.disconnect();
       _connector = null;
     }
     notifyListeners();
+  }
+
+  /// The sim link died mid-session (sim exited, socket dropped): flip to
+  /// the error state and DROP the last telemetry snapshot so the map and
+  /// the aircraft panel show "not connected" instead of frozen stale
+  /// values.
+  void _onLinkLost() {
+    if (_state == SimConnectionState.connected) {
+      _state = SimConnectionState.error;
+      _error = 'simulator connection lost';
+      telemetry.value = null;
+      AppLog.w('sim-link', 'link lost mid-session');
+      notifyListeners();
+    }
   }
 
   void _onTelemetry(SimTelemetry value) {
