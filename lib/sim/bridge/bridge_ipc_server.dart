@@ -5,6 +5,8 @@ import 'dart:math';
 
 import '../../core/logging/app_log.dart';
 import '../xplane/xplane_web_client.dart';
+import 'catalog/catalog_entry.dart';
+import 'catalog/catalog_service.dart';
 import 'control_service.dart';
 import 'telemetry_store.dart';
 
@@ -107,6 +109,16 @@ class BridgeIpcServer {
           await _handleWrite(request);
         case '/command':
           await _handleCommand(request);
+        case '/catalog/search':
+          await _handleCatalogSearch(request);
+        case '/catalog/describe':
+          await _handleCatalogDescribe(request);
+        case '/catalog/status':
+          _respond(request, 200, {
+            'loaded': CatalogService.instance.loaded,
+            'runtimeMerged': CatalogService.instance.runtimeMerged,
+            'size': CatalogService.instance.size,
+          });
         default:
           _respond(request, 404, {'error': 'not found'});
       }
@@ -239,6 +251,85 @@ class BridgeIpcServer {
     final decoded = jsonDecode(text);
     return decoded is Map<String, dynamic> ? decoded : const {};
   }
+
+  // ── Capability Catalog endpoints ────────────────────────────────────
+
+  /// POST /catalog/search {query, kind?, available_only?, limit?} —
+  /// ranked keyword results (the deterministic retrieval the copilot
+  /// uses instead of reading the 5600-line file).
+  Future<void> _handleCatalogSearch(HttpRequest request) async {
+    if (request.method != 'POST') {
+      _respond(request, 405, {'error': 'POST only'});
+      return;
+    }
+    final body = await _jsonBody(request);
+    final query = (body['query'] ?? '').toString().trim();
+    if (query.isEmpty) {
+      _respond(request, 400, {'error': 'query is required'});
+      return;
+    }
+    final kind = switch (body['kind']) {
+      'dataref' => CatalogKind.dataref,
+      'command' => CatalogKind.command,
+      _ => null,
+    };
+    final limitRaw = body['limit'];
+    final limit = limitRaw is num ? limitRaw.toInt().clamp(1, 20) : 8;
+    final results = await CatalogService.instance.search(
+      query,
+      kind: kind,
+      availableOnly: body['available_only'] == true,
+      limit: limit,
+      transport: controlTransport?.call(),
+    );
+    _respond(request, 200, {
+      'results': [for (final e in results) _entryJson(e)],
+      'has_more': results.length == limit,
+    });
+  }
+
+  /// POST /catalog/describe {name, kind?} — full metadata for one exact
+  /// name (unit + encoding rules + runtime presence).
+  Future<void> _handleCatalogDescribe(HttpRequest request) async {
+    if (request.method != 'POST') {
+      _respond(request, 405, {'error': 'POST only'});
+      return;
+    }
+    final body = await _jsonBody(request);
+    final name = (body['name'] ?? '').toString().trim();
+    if (name.isEmpty) {
+      _respond(request, 400, {'error': 'name is required'});
+      return;
+    }
+    final kind = switch (body['kind']) {
+      'dataref' => CatalogKind.dataref,
+      'command' => CatalogKind.command,
+      _ => null,
+    };
+    final entry = CatalogService.instance.describe(name, kind: kind);
+    if (entry == null) {
+      final suggestions =
+          CatalogService.instance.suggest(name, kind: kind ?? CatalogKind.dataref);
+      _respond(request, 404, {
+        'error': 'unknown name',
+        if (suggestions.isNotEmpty)
+          'suggestions': [for (final s in suggestions) s.name],
+      });
+      return;
+    }
+    _respond(request, 200, _entryJson(entry));
+  }
+
+  static Map<String, dynamic> _entryJson(CatalogEntry e) => {
+        'name': e.name,
+        'kind': e.kind.name,
+        if (e.dataType != null) 'dataType': e.dataType,
+        if (e.writable != null) 'writable': e.writable,
+        if (e.unit != null) 'unit': e.unit,
+        if (e.description != null) 'description': e.description,
+        'available': e.available,
+        'source': e.source.name,
+      };
 
   static Map<String, dynamic> _telemetryJson(dynamic t) => {
         'latitude': (t.latitude as num).toDouble(),

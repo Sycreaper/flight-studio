@@ -1154,6 +1154,12 @@ class AppLocalizationsZh extends AppLocalizations {
   String get mcpToolSimRead => '读取模拟器数据';
 
   @override
+  String get mcpToolSimSearch => '搜索模拟能力';
+
+  @override
+  String get mcpToolSimDescribe => '查询模拟能力详情';
+
+  @override
   String get mcpToolSimWrite => '写入模拟器数据';
 
   @override
@@ -1226,7 +1232,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get simConnConnected => '已连接';
 
   @override
-  String get simConnError => '连接失败';
+  String get simConnError => '未连接';
 
   @override
   String get simConnVersion => 'X-Plane 版本';

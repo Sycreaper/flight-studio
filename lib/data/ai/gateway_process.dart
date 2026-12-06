@@ -29,8 +29,42 @@ class GatewayProcess {
 
   /// Catalog paths resolved at the last spawn (null before the first
   /// spawn / when the install has no catalogs) — the per-turn chat
-  /// context reads these to point the copilot at the official files.
+  /// context and the Bridge read these to point the copilot at the
+  /// official files.
   ({String datarefsPath, String? commandsPath})? catalogPaths;
+
+  /// Resolves the official catalog files of the FIRST configured
+  /// X-Plane install: DataRefs.txt (required) + Commands.txt (optional)
+  /// under `<install>/Resources/plugins/`. Null when no install is
+  /// configured or DataRefs.txt is missing. Shared by the gateway env
+  /// (per-spawn) and the Bridge boot — the Bridge CANNOT rely on
+  /// [catalogPaths] alone: that field is only populated during a
+  /// gateway spawn, which happens on the first chat message, long
+  /// after `BridgeService.start()` needed the paths at boot.
+  static Future<({String datarefsPath, String? commandsPath})?>
+      findCatalogPaths() async {
+    try {
+      final sims = await SharedPreferencesAsync().getString(
+            SettingsKeys.simulators,
+          ) ??
+          '';
+      final first = SimulatorInstall.decodeList(sims)
+          .where((s) => s.type == SimulatorType.xplane12)
+          .firstOrNull;
+      if (first == null) return null;
+      final plugins = p.join(first.path, 'Resources', 'plugins');
+      final datarefs = File(p.join(plugins, 'DataRefs.txt'));
+      if (!await datarefs.exists()) return null;
+      final commands = File(p.join(plugins, 'Commands.txt'));
+      return (
+        datarefsPath: datarefs.path,
+        commandsPath: await commands.exists() ? commands.path : null,
+      );
+    } on Exception {
+      // Settings unreadable (fresh install / tests) — callers degrade.
+      return null;
+    }
+  }
 
   /// Bearer token for THIS app's gateway session. Generated before each
   /// spawn and handed to the gateway via `FLIGHTSTUDIO_GATEWAY_TOKEN`; the
@@ -123,36 +157,15 @@ class GatewayProcess {
     // dataref/command catalogs of the configured X-Plane install. The
     // tools' descriptions point the AI at these (env-resolved at
     // runtime) so it never guesses dataref names. Also cached in
-    // [catalogPaths] for the per-turn context the app itself sends.
-    try {
-      final sims = await SharedPreferencesAsync().getString(
-            SettingsKeys.simulators,
-          ) ??
-          '';
-      final first = SimulatorInstall.decodeList(sims)
-          .where((s) => s.type == SimulatorType.xplane12)
-          .firstOrNull;
-      if (first != null) {
-        final plugins = p.join(first.path, 'Resources', 'plugins');
-        final datarefs = File(p.join(plugins, 'DataRefs.txt'));
-        final commands = File(p.join(plugins, 'Commands.txt'));
-        if (await datarefs.exists()) {
-          env['FLIGHTSTUDIO_DATAREFS_PATH'] = datarefs.path;
-        }
-        if (await commands.exists()) {
-          env['FLIGHTSTUDIO_COMMANDS_PATH'] = commands.path;
-        }
-        if (await datarefs.exists()) {
-          catalogPaths = (
-            datarefsPath: datarefs.path,
-            commandsPath:
-                await commands.exists() ? commands.path : null,
-          );
-        }
+    // [catalogPaths] for anyone reading them later.
+    final catalogs = await findCatalogPaths();
+    if (catalogs != null) {
+      catalogPaths = catalogs;
+      env['FLIGHTSTUDIO_DATAREFS_PATH'] = catalogs.datarefsPath;
+      final commands = catalogs.commandsPath;
+      if (commands != null) {
+        env['FLIGHTSTUDIO_COMMANDS_PATH'] = commands;
       }
-    } on Exception {
-      // Settings/format unavailable (tests) — tools fall back to generic
-      // guidance without a concrete path.
     }
     final cwd = Directory.current.path;
     if (await File(p.join(cwd, 'bin', 'mcp_flightstudio_core.dart'))

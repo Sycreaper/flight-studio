@@ -60,6 +60,16 @@ abstract class XPlaneTransport {
   /// Resolves command NAMES to session ids; unknown names omitted.
   Future<Map<String, int>> resolveCommands(Set<String> names);
 
+  /// Enumerates EVERY dataref registered this session (official
+  /// pagination, `fields=id,name`): name + session id pairs. Includes
+  /// third-party aircraft datarefs the install catalogs don't know.
+  /// Empty before the first flight loads.
+  Future<List<(String, int)>> enumerateDatarefs();
+
+  /// Enumerates every command registered this session (v2+; v1 servers
+  /// return an empty list — they have no command API).
+  Future<List<(String, int)>> enumerateCommands();
+
   /// Closes the transport (socket + pending state).
   Future<void> dispose();
 }
@@ -113,11 +123,14 @@ class XPlaneWebClient implements XPlaneTransport {
         // least a 12.1.1 (v1) server via the v1 dataref count.
         final v1Alive = await _probeV1();
         if (!v1Alive) {
-          throw Exception('X-Plane Web API unreachable on port $port');
+          throw Exception('X-Plane not connected');
         }
         capabilities = null;
       } else {
-        throw Exception('X-Plane Web API unreachable on port $port');
+        // Connection refused / timeout — the sim simply is not there
+        // (not started, or the port differs). Plain "not connected";
+        // port details live in the settings UI, not in the error.
+        throw Exception('X-Plane not connected');
       }
     }
     final negotiation = negotiateApiVersion(capabilities);
@@ -342,6 +355,48 @@ class XPlaneWebClient implements XPlaneTransport {
   }
 
   @override
+  Future<List<(String, int)>> enumerateDatarefs() async {
+    return _enumerateAll('datarefs');
+  }
+
+  @override
+  Future<List<(String, int)>> enumerateCommands() async {
+    if (negotiatedVersion == 'v1') return const [];
+    return _enumerateAll('commands');
+  }
+
+  /// Paginates `GET {base}/{kind}?start=…&limit=…` until exhausted
+  /// (the official API caps page size; `has_more` pagination is
+  /// signalled via a growing `start` cursor).
+  Future<List<(String, int)>> _enumerateAll(String kind) async {
+    final out = <(String, int)>[];
+    const pageSize = 1000;
+    var start = 0;
+    while (true) {
+      final res = await _dio.get<Map<String, dynamic>>(
+        '$_base/$kind',
+        queryParameters: {
+          'start': start,
+          'limit': pageSize,
+          'fields': 'id,name',
+        },
+      );
+      final list = res.data?['data'];
+      if (list is! List || list.isEmpty) break;
+      for (final row in list) {
+        if (row is Map) {
+          final id = row['id'];
+          final name = row['name'];
+          if (id is int && name is String) out.add((name, id));
+        }
+      }
+      if (list.length < pageSize) break;
+      start += list.length;
+    }
+    return out;
+  }
+
+  @override
   Future<void> dispose() async {
     _socket = null;
     _sink = null;
@@ -441,6 +496,16 @@ class FakeXPlaneTransport implements XPlaneTransport {
         for (final e in knownCommands.entries)
           if (names.contains(e.key)) e.key: e.value,
       };
+
+  @override
+  Future<List<(String, int)>> enumerateDatarefs() async => [
+        for (final e in known.entries) (e.key, e.value),
+      ];
+
+  @override
+  Future<List<(String, int)>> enumerateCommands() async => apiVersion == 'v1'
+      ? const []
+      : [for (final e in knownCommands.entries) (e.key, e.value)];
 
   @override
   Stream<Map<int, dynamic>> get updates => _updates.stream;

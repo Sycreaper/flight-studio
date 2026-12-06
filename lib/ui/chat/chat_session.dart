@@ -260,28 +260,28 @@ class ChatSession extends ChangeNotifier {
   }
 
   /// Per-turn context injected with EVERY message: runtime facts the
-  /// gateway cannot derive — the X-Plane reference-catalog paths of the
-  /// configured install (so the copilot looks dataref/command names up
-  /// instead of guessing) and the live sim-link state.
+  /// gateway cannot derive — the live sim-link state and the tool-usage
+  /// guidance for the capability catalog (find names programmatically,
+  /// never guess).
   String? _turnContext() {
-    final lines = <String>[];
-    final catalogs = GatewayProcess.instance.catalogPaths;
-    if (catalogs != null) {
-      lines.add('X-Plane DataRefs.txt (official dataref catalog — NEVER '
-          'guess dataref names, look them up here; columns: path, type, '
-          'writable, units, description; radio frequency datarefs are kHz '
-          'channel numbers, e.g. com1_frequency_hz_833 = 121625 for '
-          '121.625 MHz): ${catalogs.datarefsPath}');
-      final commands = catalogs.commandsPath;
-      if (commands != null) {
-        lines.add('X-Plane Commands.txt (official command catalog): '
-            '$commands');
-      }
-    }
     final link = SimConnectionService.instance.state;
-    lines.add('Simulator link: ${link.name}'
-        '${link == SimConnectionState.connected ? ' (telemetry live)' : ''}');
-    return lines.isEmpty ? null : lines.join('\n');
+    final lines = <String>[
+      'Simulator context:',
+      '- Simulator: X-Plane',
+      '- Connection: ${link.name}'
+          '${link == SimConnectionState.connected ? ' (telemetry live)' : ''}',
+      'Tool usage:',
+      '- Use get_sim_state for basic flight status.',
+      '- Use sim_search to discover unknown datarefs or commands '
+          '(English or Chinese keywords).',
+      '- Use sim_describe for exact metadata and units.',
+      '- Use sim_read to obtain live values.',
+      '- NEVER invent dataref or command names.',
+      '- Search results are metadata, not live values.',
+      '- Do not read project source files or raw catalog files to '
+          'discover simulator variables.',
+    ];
+    return lines.join('\n');
   }
 
   /// Sends the user's decision on the pending tool approval (the embedded

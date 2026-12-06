@@ -33,6 +33,10 @@ class ControlService {
 
   /// Writes one dataref and reads the value back. No content gate — the
   /// gateway already ran the ladder; the user already saw the card.
+  /// Outcome is THREE-state per the audit (never a false success):
+  ///   verified            — write + read-back match
+  ///   accepted_unverified — sim accepted, read-back unavailable
+  ///   value_mismatch      — read-back differs (aircraft manages it)
   Future<ControlResult> writeDataref(
     XPlaneTransport transport,
     String datarefName,
@@ -51,16 +55,34 @@ class ControlService {
       return ControlFailure('write rejected by the simulator: ${e.message}');
     }
     // Read-back verification: catches read-only datarefs and
-    // aircraft-managed values that silently revert.
+    // aircraft-managed values that silently revert. Floating-point
+    // datarefs compare with a small tolerance, never exact equality.
     final back = await transport.readValue(id);
-    if (back != null && back != value) {
+    if (back == null) {
+      // Accepted but unverifiable — report it as such.
+      AppLog.w('bridge-control',
+          'write accepted, read-back unavailable: $datarefName');
+      return const ControlOk(
+        'write accepted (unverified — the value could not be read back)',
+      );
+    }
+    if (!_numericEquals(back, value)) {
       return ControlFailure(
         'write was accepted but the value read back as $back — '
         'the aircraft may manage this dataref itself',
       );
     }
     AppLog.i('bridge-control', 'write ok: $datarefName = $value');
-    return ControlOk('$datarefName set to $value');
+    return ControlOk('$datarefName set to $value (verified)');
+  }
+
+  /// Tolerance compare for float datarefs (relative epsilon 1e-6).
+  static bool _numericEquals(num a, num b) {
+    if (a == b) return true;
+    final aa = a.toDouble();
+    final bb = b.toDouble();
+    return (aa - bb).abs() <=
+        1e-6 * (aa.abs() > bb.abs() ? aa.abs() : bb.abs());
   }
 
   /// Activates one command by name (press-and-release by default).

@@ -121,6 +121,7 @@ class XPlaneConnector extends SimulatorConnector {
         onDone: _onConnectionLost,
       );
       _state = SimConnectionState.connected;
+      _rediscoveryDelay = const Duration(seconds: 4); // fresh backoff
       _scheduleRediscovery();
     } on Exception {
       await transport.dispose();
@@ -133,13 +134,15 @@ class XPlaneConnector extends SimulatorConnector {
   /// Re-resolves the manifest while the position datarefs are missing —
   /// the official docs note that no datarefs exist until the first
   /// flight is loaded, so a connect at the main menu resolves nothing
-  /// and must keep retrying (backoff capped at 15 s) until a flight
-  /// loads. Stops as soon as lat/lon resolve.
+  /// and must keep retrying (TRUE exponential backoff, 4 s doubling to a
+  /// 15 s cap, kept across retries) until a flight loads. Stops as
+  /// soon as lat/lon resolve; resets when a fresh connect() runs.
+  Duration _rediscoveryDelay = const Duration(seconds: 4);
+
   void _scheduleRediscovery() {
     if (hasPositionFix || _state != SimConnectionState.connected) return;
     _discoveryTimer?.cancel();
-    var delay = const Duration(seconds: 4);
-    _discoveryTimer = Timer(delay, () async {
+    _discoveryTimer = Timer(_rediscoveryDelay, () async {
       if (_state != SimConnectionState.connected) return;
       if (hasPositionFix) return;
       try {
@@ -154,9 +157,9 @@ class XPlaneConnector extends SimulatorConnector {
         // over the state.
       }
       if (!hasPositionFix && _state == SimConnectionState.connected) {
-        delay = delay * 2;
-        if (delay > const Duration(seconds: 15)) {
-          delay = const Duration(seconds: 15);
+        _rediscoveryDelay *= 2;
+        if (_rediscoveryDelay > const Duration(seconds: 15)) {
+          _rediscoveryDelay = const Duration(seconds: 15);
         }
         _scheduleRediscovery();
       }

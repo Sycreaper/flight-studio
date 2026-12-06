@@ -1167,6 +1167,12 @@ class AppLocalizationsEn extends AppLocalizations {
   String get mcpToolSimRead => 'Read simulator datarefs';
 
   @override
+  String get mcpToolSimSearch => 'Search simulator capabilities';
+
+  @override
+  String get mcpToolSimDescribe => 'Describe simulator capability';
+
+  @override
   String get mcpToolSimWrite => 'Write simulator dataref';
 
   @override
@@ -1241,7 +1247,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get simConnConnected => 'Connected';
 
   @override
-  String get simConnError => 'Connection failed';
+  String get simConnError => 'Not connected';
 
   @override
   String get simConnVersion => 'X-Plane version';

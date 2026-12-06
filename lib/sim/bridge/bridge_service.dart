@@ -4,9 +4,11 @@ import 'dart:io' show Platform;
 import 'package:flutter/foundation.dart';
 
 import '../../core/logging/app_log.dart';
+import '../../data/ai/gateway_process.dart';
 import '../sim_connection_service.dart';
 import '../xplane/xplane_connector.dart';
 import 'bridge_ipc_server.dart';
+import 'catalog/catalog_service.dart';
 import 'telemetry_store.dart';
 
 /// Root of the FlightStudio Bridge (in-process milestone): owns the ONE
@@ -35,8 +37,9 @@ class BridgeService extends ChangeNotifier {
   /// The token the MCP server must present (null before [start]).
   String? get ipcToken => _ipc?.token;
 
-  /// Boots the store + IPC server. Skipped under `flutter test` — no
-  /// MCP server exists there to serve and the socket must not linger.
+  /// Boots the store + IPC server + capability catalog. Skipped under
+  /// `flutter test` — no MCP server exists there to serve and the
+  /// socket must not linger.
   Future<void> start() async {
     if (_ipc != null) return;
     if (Platform.environment.containsKey('FLUTTER_TEST')) {
@@ -44,6 +47,19 @@ class BridgeService extends ChangeNotifier {
       return;
     }
     try {
+      // The capability catalog (DataRefs.txt/Commands.txt of the
+      // configured install) loads before the IPC server so the
+      // catalog endpoints serve from the first request. The instance
+      // cache is only filled during gateway spawn (first chat); at
+      // boot it is still null, so resolve the paths directly.
+      final catalogs = GatewayProcess.instance.catalogPaths ??
+          await GatewayProcess.findCatalogPaths();
+      if (catalogs != null) {
+        await CatalogService.instance.load(
+          datarefsPath: catalogs.datarefsPath,
+          commandsPath: catalogs.commandsPath,
+        );
+      }
       final ipc = BridgeIpcServer(
         store: store,
         // The live connector's transport powers the control endpoints;

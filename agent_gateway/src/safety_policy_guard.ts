@@ -39,6 +39,8 @@ const TOOL_KINDS: Array<{tool: string; kind: ToolKind}> = [
     {tool: "search_manual", kind: "read"},
     {tool: "get_sim_state", kind: "read"},
     {tool: "sim_read", kind: "read"},
+    {tool: "sim_search", kind: "read"},
+    {tool: "sim_describe", kind: "read"},
     {tool: "propose_action_plan", kind: "read"},
     {tool: "render_map", kind: "read"},
     {tool: "set_com_frequency", kind: "write"},

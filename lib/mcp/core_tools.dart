@@ -89,32 +89,14 @@ class CoreToolServer {
   }
 
   /// The FlightStudio Core tool registry.
-  /// The X-Plane install's official catalog files (env-resolved, null
-  /// when the app could not resolve an install). Tool descriptions point
-  /// the AI here so dataref/command names are looked up, never guessed.
-  static String? get _datarefsCatalogPath =>
-      Platform.environment['FLIGHTSTUDIO_DATAREFS_PATH'];
-  static String? get _commandsCatalogPath =>
-      Platform.environment['FLIGHTSTUDIO_COMMANDS_PATH'];
-
-  /// Guidance suffix shared by the sim tools: where to find names/units.
-  static String get _catalogGuidance {
-    final path = _datarefsCatalogPath;
-    final commands = _commandsCatalogPath;
-    final commandHint = commands == null
-        ? ''
-        : ' Command names are in "$commands".';
-    if (path == null) {
-      return ' Dataref names are in the sim\'s DataRefs.txt (columns: '
-          'path, type, writable, units, description) — ask the user for '
-          'the exact name if unsure.$commandHint';
-    }
-    return ' NEVER guess dataref names — look them up first in '
-        '"$path" (the official X-Plane catalog; columns: path, type, '
-        'writable, units, description — read it with your file tool). '
-        'Beware unit traps: e.g. radios use kHz channel numbers '
-        '(com1_frequency_hz_833 is kHz, not Hz).$commandHint';
-  }
+  /// Guidance suffix shared by the sim tools: program-first discovery.
+  /// The catalog files are NEVER surfaced to the AI — sim_search does
+  /// the retrieval deterministically.
+  static String get _catalogGuidance =>
+      ' Use sim_search to find/confirm the exact name (English or Chinese '
+      'keywords) and sim_describe for units before calling. Never guess '
+      'names; radio datarefs ending _hz_833 hold kHz channel numbers '
+      '(121625 = 121.625 MHz).';
 
   List<CoreTool> get tools => [
         CoreTool(
@@ -225,6 +207,83 @@ class CoreToolServer {
           },
           level: SafetyLevel.confirmedWrite,
           execute: _simWrite,
+        ),
+        CoreTool(
+          name: 'sim_search',
+          description: 'Search X-Plane datarefs and commands by keyword '
+              '(English or Chinese) — THE way to find the exact name, unit, '
+              'type and writability before using sim_read/sim_write/'
+              'send_sim_command. Returns a short ranked list. NEVER guess '
+              'names and never read raw catalog files '
+              '(搜索数据/查指令/变量名).',
+          schema: const {
+            'type': 'object',
+            'properties': {
+              'query': {
+                'type': 'string',
+                'description': 'Keywords, e.g. "autopilot selected '
+                    'altitude" or "自动挡预选高度"',
+              },
+              'kind': {
+                'type': 'string',
+                'enum': ['dataref', 'command'],
+                'description': 'Filter to datarefs or commands',
+              },
+              'available_only': {
+                'type': 'boolean',
+                'description': 'Only entries the current flight actually '
+                    'registered',
+              },
+              'limit': {'type': 'number', 'description': 'Max results (1-20)'},
+            },
+            'required': ['query'],
+          },
+          level: SafetyLevel.publicData,
+          execute: _simSearch,
+        ),
+        CoreTool(
+          name: 'sim_describe',
+          description: 'Full metadata for ONE exact dataref/command name: '
+              'type, RAW unit (with encoding rules — e.g. _833 radio '
+              'datarefs are kHz channel numbers), writability, runtime '
+              'presence. Use after sim_search (查询详情/单位).',
+          schema: const {
+            'type': 'object',
+            'properties': {
+              'name': {'type': 'string'},
+              'kind': {
+                'type': 'string',
+                'enum': ['dataref', 'command'],
+              },
+            },
+            'required': ['name'],
+          },
+          level: SafetyLevel.publicData,
+          execute: _simDescribe,
+        ),
+        CoreTool(
+          name: 'send_sim_command',
+          description: 'Trigger an X-Plane command (a momentary action: '
+              'pause, toggle ATC menu, gear-anim commands…) by exact name '
+              'from sim_search. Optional press duration. L2 asks the user '
+              'for approval; L3 runs directly (发送指令).',
+          schema: const {
+            'type': 'object',
+            'properties': {
+              'command': {
+                'type': 'string',
+                'description': 'Exact command name, e.g. '
+                    'sim/operation/pause',
+              },
+              'duration': {
+                'type': 'number',
+                'description': 'Press duration in seconds (0 = tap)',
+              },
+            },
+            'required': ['command'],
+          },
+          level: SafetyLevel.confirmedWrite,
+          execute: _sendSimCommand,
         ),
       ];
 
@@ -404,7 +463,7 @@ class CoreToolServer {
 
   /// Shared Bridge-IPC plumbing: base URL + token or a user-facing
   /// reason string when the app-side Bridge is not reachable.
-  (String?, String, String?) _bridgeEndpoint() {
+  (String?, String, String) _bridgeEndpoint() {
     final port = Platform.environment['FLIGHTSTUDIO_BRIDGE_PORT']?.trim();
     final token = Platform.environment['FLIGHTSTUDIO_BRIDGE_TOKEN']?.trim();
     if (port == null || port.isEmpty || token == null || token.isEmpty) {
@@ -413,7 +472,7 @@ class CoreToolServer {
         'Simulator access is unavailable: the FlightStudio app is not '
         'running (it hosts the telemetry Bridge). Start the Flight Studio '
         'desktop app and connect the simulator there.',
-        null,
+        '',
       );
     }
     return ('http://127.0.0.1:$port', '', token);
@@ -437,16 +496,29 @@ class CoreToolServer {
       final data = res.data ?? const <String, dynamic>{};
       final values = data['values'] as Map? ?? const {};
       final notFound = data['missing'] as List? ?? const [];
+      // Units + near-miss suggestions come from the catalog endpoint —
+      // one round-trip for ALL names (the MCP process has no local
+      // catalog; the Bridge owns it).
+      final catalog = await _catalogLookup(base, token, names);
       final b = StringBuffer('## Dataref values');
       b.writeln();
       for (final name in names) {
         final v = values[name];
-        b.writeln('- $name = ${v ?? '(unavailable in this flight)'}');
+        final unit = catalog[name]?['unit'];
+        b.writeln('- $name = '
+            '${v ?? '(unavailable in this flight)'}'
+            '${unit == null ? '' : ' [$unit]'}');
       }
       if (notFound.isNotEmpty) {
         b.writeln();
-        b.writeln('${notFound.length} name(s) not found — check spelling or '
-            'the aircraft may not expose them.');
+        b.writeln('Unknown name(s): ${notFound.join(', ')}.');
+        for (final name in notFound.take(3)) {
+          final suggested = catalog[name]?['suggestion'];
+          if (suggested is String && suggested.isNotEmpty) {
+            b.writeln('Did you mean `$suggested`?');
+          }
+        }
+        b.writeln('(Use sim_search to find the correct name.)');
       }
       return b.toString().trim();
     } on DioException catch (e) {
@@ -475,6 +547,161 @@ class CoreToolServer {
       return '${data['ok'] ?? data['error'] ?? 'unknown outcome'}';
     } on DioException catch (e) {
       return 'Bridge write failed: ${e.response?.statusCode ?? e.message}';
+    }
+  }
+
+  /// One round-trip to the catalog describe endpoint per name (small N —
+  /// sim_read caps at 32). Returns name → {unit?, suggestion?} where
+  /// suggestion is a near-miss hint for unknown names. Failures degrade
+  /// to an empty map — units are an enrichment, never a blocker.
+  Future<Map<String, Map<String, dynamic>>> _catalogLookup(
+    String base,
+    String token,
+    List<String> names,
+  ) async {
+    final out = <String, Map<String, dynamic>>{};
+    for (final name in names) {
+      try {
+        final res = await _bridgeRest.post<Map<String, dynamic>>(
+          '$base/catalog/describe',
+          data: {'name': name},
+          options: Options(
+            headers: {'Authorization': 'Bearer $token'},
+            validateStatus: (status) => status != null && status < 500,
+          ),
+        );
+        final data = res.data ?? const <String, dynamic>{};
+        if (res.statusCode == 404) {
+          final suggestions = (data['suggestions'] as List?) ?? const [];
+          out[name] = {
+            if (suggestions.isNotEmpty) 'suggestion': suggestions.first,
+          };
+        } else {
+          out[name] = {'unit': data['unit']};
+        }
+      } on Exception {
+        // Catalog unreachable — values still serve without units.
+      }
+    }
+    return out;
+  }
+
+  Future<String> _simSearch(Map<String, dynamic> args) async {
+    final (base, missing, token) = _bridgeEndpoint();
+    if (base == null) return missing;
+    final query = (args['query'] ?? '').toString().trim();
+    if (query.isEmpty) return 'query: give keywords to search for.';
+    try {
+      final res = await _bridgeRest.post<Map<String, dynamic>>(
+        '$base/catalog/search',
+        data: {
+          'query': query,
+          if (args['kind'] != null) 'kind': args['kind'],
+          if (args['available_only'] == true) 'available_only': true,
+          if (args['limit'] is num) 'limit': args['limit'],
+        },
+        options: Options(headers: {'Authorization': 'Bearer $token'}),
+      );
+      final results = (res.data?['results'] as List?) ?? const [];
+      if (results.isEmpty) {
+        return 'No catalog match for "$query". Try different keywords or '
+            'the feature may use an aircraft-specific dataref '
+            '(search with available_only=true while the sim runs).';
+      }
+      final hasMore = res.data?['has_more'] == true;
+      final b = StringBuffer('## Catalog results for "$query"');
+      b.writeln();
+      for (final r in results.whereType<Map>()) {
+        final unit = r['unit'];
+        b.writeln('- ${r['kind']} `'
+            '${r['name']}`'
+            '${unit != null ? ' [$unit]' : ''}'
+            '${r['writable'] == true ? ' (writable)' : ''}'
+            '${r['available'] == true ? ' · live' : ''}'
+            '${r['description'] != null ? ' — ${r['description']}' : ''}');
+      }
+      if (hasMore) {
+        b.writeln();
+        b.writeln('(more results exist — refine the query)');
+      }
+      return b.toString().trim();
+    } on DioException catch (e) {
+      return 'Catalog search failed: ${e.response?.statusCode ?? e.message}';
+    }
+  }
+
+  Future<String> _simDescribe(Map<String, dynamic> args) async {
+    final (base, missing, token) = _bridgeEndpoint();
+    if (base == null) return missing;
+    final name = (args['name'] ?? '').toString().trim();
+    if (name.isEmpty) return 'name is required.';
+    try {
+      final res = await _bridgeRest.post<Map<String, dynamic>>(
+        '$base/catalog/describe',
+        data: {
+          'name': name,
+          if (args['kind'] != null) 'kind': args['kind'],
+        },
+        options: Options(
+          headers: {'Authorization': 'Bearer $token'},
+          validateStatus: (status) => status != null && status < 500,
+        ),
+      );
+      final data = res.data ?? const <String, dynamic>{};
+      if (res.statusCode == 404) {
+        final suggestions = (data['suggestions'] as List?) ?? const [];
+        return 'Unknown name "$name".'
+            '${suggestions.isEmpty ? '' : ' Did you mean: '
+                '${suggestions.join(', ')}?'}';
+      }
+      final b = StringBuffer('## ${data['kind']} `'
+          '${data['name']}`');
+      b.writeln();
+      if (data['dataType'] != null) {
+        b.writeln('- Type: ${data['dataType']}');
+      }
+      final unit = data['unit'];
+      b.writeln('- Unit: ${unit ?? 'unknown (verify before converting)'}');
+      if (unit != null && '$unit'.contains('hz_833')) {
+        b.writeln('  NOTE: `_833` datarefs are kHz CHANNEL numbers '
+            '(121625 = 121.625 MHz), not Hz.');
+      }
+      b.writeln('- Writable: ${data['writable'] ?? 'unknown'}');
+      b.writeln('- Registered in current flight: '
+          '${data['available'] == true ? 'yes' : 'no/unknown'}');
+      if (data['description'] != null) {
+        b.writeln('- Description: ${data['description']}');
+      }
+      return b.toString().trim();
+    } on DioException catch (e) {
+      return 'Catalog describe failed: ${e.response?.statusCode ?? e.message}';
+    }
+  }
+
+  Future<String> _sendSimCommand(Map<String, dynamic> args) async {
+    final (base, missing, token) = _bridgeEndpoint();
+    if (base == null) return missing;
+    final command = (args['command'] ?? '').toString().trim();
+    if (command.isEmpty) {
+      return 'command is required — find exact names with sim_search '
+          '(kind: command).';
+    }
+    try {
+      final res = await _bridgeRest.post<Map<String, dynamic>>(
+        '$base/command',
+        data: {
+          'command': command,
+          if (args['duration'] is num) 'duration': args['duration'],
+        },
+        options: Options(
+          headers: {'Authorization': 'Bearer $token'},
+          validateStatus: (status) => status != null && status < 500,
+        ),
+      );
+      final data = res.data ?? const <String, dynamic>{};
+      return '${data['ok'] ?? data['error'] ?? 'unknown outcome'}';
+    } on DioException catch (e) {
+      return 'Command failed: ${e.response?.statusCode ?? e.message}';
     }
   }
 

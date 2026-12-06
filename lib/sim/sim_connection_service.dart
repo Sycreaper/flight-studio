@@ -7,6 +7,7 @@ import '../core/logging/app_log.dart';
 import '../data/settings/settings_controller.dart';
 import '../data/settings/simulator_install.dart';
 import 'bridge/bridge_service.dart';
+import 'bridge/catalog/catalog_service.dart';
 import 'bridge/telemetry_store.dart';
 import 'simulator_connector.dart';
 import 'xplane/xplane_connector.dart';
@@ -129,6 +130,9 @@ class SimConnectionService extends ChangeNotifier {
       store
         ..markState(SimConnectionState.error)
         ..clear();
+      // The catalog's runtime ids died with the session — drop them so
+      // availability scoring never reports stale registrations.
+      CatalogService.instance.resetRuntime();
       AppLog.w('sim-link', 'link lost mid-session');
       notifyListeners();
     }

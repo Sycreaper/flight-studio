@@ -2348,6 +2348,18 @@ abstract class AppLocalizations {
   /// **'Read simulator datarefs'**
   String get mcpToolSimRead;
 
+  /// No description provided for @mcpToolSimSearch.
+  ///
+  /// In en, this message translates to:
+  /// **'Search simulator capabilities'**
+  String get mcpToolSimSearch;
+
+  /// No description provided for @mcpToolSimDescribe.
+  ///
+  /// In en, this message translates to:
+  /// **'Describe simulator capability'**
+  String get mcpToolSimDescribe;
+
   /// No description provided for @mcpToolSimWrite.
   ///
   /// In en, this message translates to:
@@ -2489,7 +2501,7 @@ abstract class AppLocalizations {
   /// No description provided for @simConnError.
   ///
   /// In en, this message translates to:
-  /// **'Connection failed'**
+  /// **'Not connected'**
   String get simConnError;
 
   /// No description provided for @simConnVersion.
