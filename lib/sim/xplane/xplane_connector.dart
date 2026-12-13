@@ -3,6 +3,7 @@ import 'dart:async';
 import '../../core/units/conversions.dart';
 import '../../data/settings/simulator_install.dart';
 import '../simulator_connector.dart';
+import 'dataref_value.dart';
 import 'xplane_web_client.dart';
 
 /// X-Plane 12 connector over the local Web API (v12.1.1+): REST probes
@@ -31,6 +32,9 @@ class XPlaneConnector extends SimulatorConnector {
 
   final _telemetry =
       StreamController<SimTelemetry>.broadcast(sync: false);
+
+  /// Last emitted snapshot (for re-emitting after an identity change).
+  SimTelemetry? _lastSnapshot;
 
   /// Raw dataref name→value companions of each telemetry snapshot (same
   /// batch, unconverted) — the TelemetryStore publishes these for the
@@ -91,12 +95,20 @@ class XPlaneConnector extends SimulatorConnector {
   static const _dApHeading = 'sim/cockpit2/autopilot/heading_dial_deg';
   static const _dApSpeedKt = 'sim/cockpit2/autopilot/airspeed_dial_kias';
   static const _dApVsFpm = 'sim/cockpit2/autopilot/vvi_dial_fpm';
-  static const _dAircraft = 'sim/aircraft/viewer/acfname';
+
+  // Aircraft identity datarefs — all STRING (`data`) refs, so they
+  // never join the numeric WS [_manifest]: the Web API only streams
+  // numbers/arrays, and per the official docs one failed subscription
+  // fails the whole batch — mixing a string ref into it would kill the
+  // entire link. They are REST-read by [_refreshAircraftIdentity].
+  static const _dAircraftName = 'sim/aircraft/viewer/acfname';
+  static const _dAircraftIcao = 'sim/aircraft/view/acf_ICAO';
+  static const _dAircraftTailnum = 'sim/aircraft/view/acf_tailnum';
 
   static const _manifest = <String>{
     _dLat, _dLon, _dElevM, _dAglFt, _dGsMs, _dIasKt, _dTasMs, _dVsFpm,
     _dHeadingTrue, _dHeadingMag, _dRoll, _dPitch,
-    _dApServos, _dApAltFt, _dApHeading, _dApSpeedKt, _dApVsFpm, _dAircraft,
+    _dApServos, _dApAltFt, _dApHeading, _dApSpeedKt, _dApVsFpm,
   };
 
   Map<String, int> _ids = const {};
@@ -123,12 +135,74 @@ class XPlaneConnector extends SimulatorConnector {
       _state = SimConnectionState.connected;
       _rediscoveryDelay = const Duration(seconds: 4); // fresh backoff
       _scheduleRediscovery();
+      // Aircraft identity: STRING refs are not streamable over the
+      // numeric WS — REST-read on connect and on every rediscovery
+      // merge (i.e. the first flight load after connect). Mid-session
+      // aircraft switches are NOT detected yet (dataref ids stay
+      // stable across loads per the docs); Phase 2's flight-load
+      // detection owns refreshing identity there.
+      unawaited(_refreshAircraftIdentity());
     } on Exception {
       await transport.dispose();
       _transport = null;
       _state = SimConnectionState.error;
       rethrow;
     }
+  }
+
+  String? _aircraftName;
+
+  /// The current aircraft's display identity: "type · tail number"
+  /// (e.g. "A330-300 · D-AIKN") when both datarefs answer, either part
+  /// alone, or the aircraft's descriptive name as the last fallback.
+  /// Null before the first flight loads / unknown aircraft.
+  String? get aircraftName => _aircraftName;
+
+  Future<void> _refreshAircraftIdentity() async {
+    if (_state != SimConnectionState.connected) return;
+    final transport = _transport;
+    if (transport == null) return;
+    try {
+      final ids = await transport.resolve(
+        {_dAircraftName, _dAircraftIcao, _dAircraftTailnum},
+      );
+      Future<String?> readText(String dataref) async {
+        final id = ids[dataref];
+        if (id == null) return null;
+        final value = await transport.readTyped(id);
+        return value is DatarefText ? value.text.trim() : null;
+      }
+
+      final identity = _composeIdentity(
+        name: await readText(_dAircraftName),
+        icao: await readText(_dAircraftIcao),
+        tailnum: await readText(_dAircraftTailnum),
+      );
+      if (identity != null && identity != _aircraftName) {
+        _aircraftName = identity;
+        final replay = _latestSnapshot(identity);
+        if (replay != null) _telemetry.add(replay);
+      }
+    } on Exception {
+      // Identity is best-effort enrichment; never disturbs the link.
+    }
+  }
+
+  /// "ICAO · tailnum" when both exist — the most useful form for users
+  /// and the copilot (before this the AI had to read the two datarefs
+  /// by hand to identify the aircraft) — then either part alone, then
+  /// the descriptive name. Null when nothing answered.
+  static String? _composeIdentity({
+    required String? name,
+    required String? icao,
+    required String? tailnum,
+  }) {
+    final parts = [icao, tailnum]
+        .map((p) => p ?? '')
+        .where((p) => p.isNotEmpty)
+        .toList();
+    if (parts.isNotEmpty) return parts.join(' · ');
+    return name == null || name.isEmpty ? null : name;
   }
 
   /// Re-resolves the manifest while the position datarefs are missing —
@@ -151,6 +225,9 @@ class XPlaneConnector extends SimulatorConnector {
           // Merge: a flight load adds ids without dropping resolved ones.
           _ids = {..._ids, ...merged};
           await _transport!.subscribe(merged.values);
+          // A flight load also means the identity may exist now (and a
+          // LATER flight load may be a different aircraft).
+          unawaited(_refreshAircraftIdentity());
         }
       } on Exception {
         // Transport died mid-rediscovery — the stream error handler takes
@@ -202,8 +279,7 @@ class XPlaneConnector extends SimulatorConnector {
     };
 
     _rawUpdates.add(raw);
-    _telemetry.add(
-      SimTelemetry(
+    final snapshot = SimTelemetry(
         latitude: lat.toDouble(),
         longitude: lon.toDouble(),
         // elevation is metres MSL → feet (DataRefs.txt: double, meters).
@@ -225,11 +301,40 @@ class XPlaneConnector extends SimulatorConnector {
         apHeadingDeg: opt(_dApHeading),
         apSpeedKt: opt(_dApSpeedKt),
         apVerticalSpeedFpm: opt(_dApVsFpm),
-        aircraftName: null, // String dataref — not streamed numerically.
+        aircraftName: _aircraftName,
         timestamp: DateTime.now(),
-      ),
-    );
+      );
+    _lastSnapshot = snapshot;
+    _telemetry.add(snapshot);
   }
+
+  /// Re-emits the last snapshot (if any) with the new aircraft name —
+  /// a flight/aircraft switch changes identity long before the next
+  /// dataref push, and the UI must not show the old name meanwhile.
+  SimTelemetry? _latestSnapshot(String name) =>
+      _lastSnapshot == null
+          ? null
+          : SimTelemetry(
+              latitude: _lastSnapshot!.latitude,
+              longitude: _lastSnapshot!.longitude,
+              altitudeFt: _lastSnapshot!.altitudeFt,
+              altitudeAglFt: _lastSnapshot!.altitudeAglFt,
+              groundSpeedKt: _lastSnapshot!.groundSpeedKt,
+              indicatedAirspeedKt: _lastSnapshot!.indicatedAirspeedKt,
+              trueAirspeedKt: _lastSnapshot!.trueAirspeedKt,
+              verticalSpeedFpm: _lastSnapshot!.verticalSpeedFpm,
+              headingDeg: _lastSnapshot!.headingDeg,
+              headingMagDeg: _lastSnapshot!.headingMagDeg,
+              pitchDeg: _lastSnapshot!.pitchDeg,
+              rollDeg: _lastSnapshot!.rollDeg,
+              autopilotOn: _lastSnapshot!.autopilotOn,
+              apAltitudeFt: _lastSnapshot!.apAltitudeFt,
+              apHeadingDeg: _lastSnapshot!.apHeadingDeg,
+              apSpeedKt: _lastSnapshot!.apSpeedKt,
+              apVerticalSpeedFpm: _lastSnapshot!.apVerticalSpeedFpm,
+              aircraftName: name,
+              timestamp: _lastSnapshot!.timestamp,
+            );
 
   @override
   Future<void> disconnect() async {
@@ -241,6 +346,8 @@ class XPlaneConnector extends SimulatorConnector {
     _transport = null;
     _ids = const {};
     _values.clear();
+    _aircraftName = null;
+    _lastSnapshot = null;
     _state = SimConnectionState.disconnected;
   }
 

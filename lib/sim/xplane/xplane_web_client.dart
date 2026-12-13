@@ -5,6 +5,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
+import 'dataref_value.dart';
 import 'xplane_api_versions.dart';
 
 /// Transport seam over X-Plane 12's local Web API (v12.1.1+):
@@ -47,6 +48,11 @@ abstract class XPlaneTransport {
   /// Reads one dataref value by session id (REST). Null on 404 — the id
   /// died (sim restart); other errors throw.
   Future<num?> readValue(int id);
+
+  /// Reads one dataref as its FULL typed value — arrays arrive whole,
+  /// strings/text and base64 `data` refs decode (see [DatarefValue]).
+  /// Null on 404.
+  Future<DatarefValue?> readTyped(int id);
 
   /// Writes one dataref value (REST PATCH). Throws on refusal:
   /// read-only dataref, unknown id, type mismatch.
@@ -274,19 +280,22 @@ class XPlaneWebClient implements XPlaneTransport {
   }
 
   @override
-  Future<num?> readValue(int id) async {
+  Future<DatarefValue?> readTyped(int id) async {
     try {
       final res = await _dio.get<dynamic>('$_base/datarefs/$id/value');
       final data = res.data is Map ? (res.data as Map)['data'] : res.data;
-      if (data is num) return data;
-      if (data is List && data.isNotEmpty && data.first is num) {
-        return data.first as num;
-      }
-      return null;
+      return decodeDatarefValue(data);
     } on DioException catch (e) {
       if (e.response?.statusCode == 404) return null;
       rethrow;
     }
+  }
+
+  @override
+  Future<num?> readValue(int id) async {
+    // Numeric compat shim: scalar or single-element arrays only.
+    final typed = await readTyped(id);
+    return typed?.asNum;
   }
 
   @override
@@ -464,6 +473,30 @@ class FakeXPlaneTransport implements XPlaneTransport {
 
   @override
   Future<num?> readValue(int id) async => _stored[id];
+
+  @override
+  Future<DatarefValue?> readTyped(int id) async {
+    final v = _stored[id];
+    if (v != null) return DatarefNumber(v);
+    final a = _storedArrays[id];
+    if (a != null) return DatarefArray(a);
+    final s = _storedStrings[id];
+    if (s != null) return DatarefText(s);
+    return null;
+  }
+
+  // Typed-value fixtures for tests (arrays / strings).
+  final Map<int, List<num>> _storedArrays = {};
+  final Map<int, String> _storedStrings = {};
+
+  /// Test fixture injection: pretend a session id holds an array value.
+  @visibleForTesting
+  void storeArray(int id, List<num> values) => _storedArrays[id] = values;
+
+  /// Test fixture injection: pretend a session id holds a string value
+  /// (e.g. the aircraft-name dataref).
+  @visibleForTesting
+  void storeString(int id, String text) => _storedStrings[id] = text;
 
   @override
   Future<void> writeValue(int id, num value) async {

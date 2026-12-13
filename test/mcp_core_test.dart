@@ -106,24 +106,28 @@ void main() {
       server.tools.firstWhere((t) => t.name == 'get_airport_data'),
       {'icao': 'zbaa'},
     );
-    expect(result, contains('ZBAA'));
-    expect(result, contains('首都国际机场'));
-    expect(result, contains('118.50 MHz')); // TWR
-    expect(result, contains('ATIS: 127.60 MHz'));
+    expect(result.isError, isFalse);
+    final text = result.text;
+    expect(text, contains('ZBAA'));
+    expect(text, contains('首都国际机场'));
+    expect(text, contains('118.50 MHz')); // TWR
+    expect(text, contains('ATIS: 127.60 MHz'));
     // Runway ends grouped into strips: 01/19 and 18L/36R.
-    expect(result, contains('01/19'));
-    expect(result, contains('18L/36R'));
-    expect(result, contains('3,660 m')); // 12008 ft → metres
+    expect(text, contains('01/19'));
+    expect(text, contains('18L/36R'));
+    expect(text, contains('3,660 m')); // 12008 ft → metres
   });
 
   test('get_airport_data rejects unknown ICAO / invalid codes', () async {
     final server = _serverWithScratchDb();
     addTearDown(server.dispose);
     final tool = server.tools.firstWhere((t) => t.name == 'get_airport_data');
-    expect(await tool.execute({'icao': 'ZZZZ'}), contains('No airport found'));
-    expect(await tool.execute({'icao': '..'}), contains('Invalid ICAO'));
+    expect((await tool.execute({'icao': 'ZZZZ'})).text,
+        contains('No airport found'));
+    expect((await tool.execute({'icao': '..'})).text,
+        contains('Invalid ICAO'));
     expect(
-      await server.invoke(tool, {'icao': ''}),
+      (await server.invoke(tool, {'icao': ''})).text,
       contains('Invalid ICAO'),
     );
   });

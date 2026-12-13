@@ -8,6 +8,7 @@ import 'dart:io';
 import 'package:flight_studio/data/ai/gateway_process.dart';
 import 'package:flight_studio/data/settings/simulator_install.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shared_preferences_platform_interface/in_memory_shared_preferences_async.dart';
 import 'package:shared_preferences_platform_interface/shared_preferences_async_platform_interface.dart';
@@ -32,15 +33,19 @@ void main() {
     bool withDatarefs = true,
     bool withCommands = true,
   }) async {
-    final plugins = Directory('${root.path}\\Resources\\plugins')
+    // p.join everywhere, mirroring the resolver: backslash literals in
+    // the old version created directory names containing '\' on Linux
+    // and the resolver's own join never found the files (CI-only
+    // failure — Windows accepts '\' as a separator, so it passed there).
+    final plugins = Directory(p.join(root.path, 'Resources', 'plugins'))
       ..createSync(recursive: true);
     if (withDatarefs) {
-      File('${plugins.path}\\DataRefs.txt').writeAsStringSync(
+      File(p.join(plugins.path, 'DataRefs.txt')).writeAsStringSync(
         'sim/cockpit/misc/barometer_setting\tfloat\ty\t???\tsetting\n',
       );
     }
     if (withCommands) {
-      File('${plugins.path}\\Commands.txt')
+      File(p.join(plugins.path, 'Commands.txt'))
           .writeAsStringSync('sim/operation/pause  Pause.\n');
     }
     final install = SimulatorInstall(

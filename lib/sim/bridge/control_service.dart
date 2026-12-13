@@ -2,6 +2,8 @@ import 'dart:async';
 
 import '../../core/logging/app_log.dart';
 import '../xplane/xplane_web_client.dart';
+import 'catalog/catalog_entry.dart';
+import 'catalog/catalog_service.dart';
 
 /// Result of one Bridge control operation.
 sealed class ControlResult {
@@ -32,7 +34,11 @@ class ControlService {
   ControlService();
 
   /// Writes one dataref and reads the value back. No content gate — the
-  /// gateway already ran the ladder; the user already saw the card.
+  /// gateway already ran the ladder; the user already saw the card —
+  /// but the catalog's DECLARED type still validates (L3 full trust is
+  /// not "no validation"): int datarefs reject non-integral values, and
+  /// a documented non-writable dataref is refused up front (the sim
+  /// would 403 anyway, this fails faster with a clearer reason).
   /// Outcome is THREE-state per the audit (never a false success):
   ///   verified            — write + read-back match
   ///   accepted_unverified — sim accepted, read-back unavailable
@@ -42,6 +48,22 @@ class ControlService {
     String datarefName,
     num value,
   ) async {
+    final meta = CatalogService.instance.describe(
+      datarefName,
+      kind: CatalogKind.dataref,
+    );
+    if (meta != null) {
+      if (meta.writable == false) {
+        return ControlFailure(
+          '"$datarefName" is documented read-only in the official catalog',
+        );
+      }
+      if (meta.dataType == 'int' && value != value.toInt()) {
+        return ControlFailure(
+          '"$datarefName" is an int dataref — $value is not integral',
+        );
+      }
+    }
     final ids = await transport.resolve({datarefName});
     final id = ids[datarefName];
     if (id == null) {

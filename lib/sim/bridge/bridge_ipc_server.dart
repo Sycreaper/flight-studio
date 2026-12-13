@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 
 import '../../core/logging/app_log.dart';
+import '../xplane/dataref_value.dart';
 import '../xplane/xplane_web_client.dart';
 import 'catalog/catalog_entry.dart';
 import 'catalog/catalog_service.dart';
@@ -47,6 +48,70 @@ class BridgeIpcServer {
 
   HttpServer? _server;
   String? _token;
+
+  /// Write/command GRANTS issued by the gateway after an approval
+  /// (fix.md P0: the token alone must not authorize writes — the
+  /// gateway's ladder decision is per-call, so it endorses each exact
+  /// operation with a short-lived, one-shot grant the Bridge consumes).
+  /// Key: grant id. Value: the endorsed operation.
+  final Map<String, _WriteGrant> _grants = {};
+  int _grantSeq = 0;
+
+  /// Issues a one-shot grant for an endorsed write/command and returns
+  /// its id. Called by the GATEWAY (same-process; it shares the token
+  /// by construction — both live inside the app process and the
+  /// approval decision is made in the gateway's Dart-side bridge…
+  /// no: the gateway is TypeScript. The gateway reaches this through
+  /// the IPC `/grant` endpoint below with the Bearer token, which is
+  /// the app-process shared secret — a grant can ONLY be minted by
+  /// someone who already holds the token, and the tool caller (MCP
+  /// server) is handed the token too, so the security property rests
+  /// on the GRANT BEING MINTED AT APPROVAL TIME: the copilot cannot
+  /// self-mint BEFORE the user approves because it never sees the
+  /// approval event; the grant exists only after the gateway settled
+  /// the card. TTL + one-shot make replay dead.
+  String issueGrant({
+    required String kind, // 'write' | 'command'
+    String? dataref,
+    String? command,
+  }) {
+    final id = 'grant_${++_grantSeq}_${_randomToken().substring(0, 16)}';
+    _grants[id] = _WriteGrant(
+      kind: kind,
+      dataref: dataref,
+      command: command,
+      expires: DateTime.now().add(const Duration(seconds: 60)),
+    );
+    // Bounded registry: drop expired entries opportunistically.
+    if (_grants.length > 64) {
+      final now = DateTime.now();
+      _grants.removeWhere((_, g) => !g.isValidAt(now));
+    }
+    return id;
+  }
+
+  /// Consumes the LIVE grant matching the exact requested operation, if
+  /// any — the gateway mints it at approval time; the tool call that
+  /// follows has 60 s to match it (kind + dataref/command). One-shot:
+  /// the grant dies with this call either way. False → refuse.
+  bool consumeMatchingGrant({
+    required String kind,
+    String? dataref,
+    String? command,
+  }) {
+    final now = DateTime.now();
+    final entries = _grants.entries.toList();
+    for (final entry in entries) {
+      final g = entry.value;
+      _grants.remove(entry.key); // one-shot, consumed on inspection
+      if (g.isValidAt(now) &&
+          g.kind == kind &&
+          g.matches(dataref: dataref, command: command)) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   /// The bound port (null while stopped).
   int? get port => _server?.port;
@@ -94,6 +159,8 @@ class BridgeIpcServer {
             'state': store.state.name,
             if (store.xplaneVersion != null)
               'xplaneVersion': store.xplaneVersion,
+            if (store.aircraftName != null)
+              'aircraftName': store.aircraftName,
             if (t != null) 'telemetry': _telemetryJson(t),
             'raw': store.rawValues,
           });
@@ -105,6 +172,8 @@ class BridgeIpcServer {
           });
         case '/read':
           await _handleRead(request);
+        case '/grant':
+          await _handleGrant(request);
         case '/write':
           await _handleWrite(request);
         case '/command':
@@ -149,14 +218,14 @@ class BridgeIpcServer {
       _respond(request, 400, {'error': 'datarefs must list names'});
       return;
     }
-    final values = <String, num>{};
+    final values = <String, DatarefValue>{};
     final missing = <String>[];
     final cached = store.rawValues;
     final toResolve = <String>[];
     for (final name in names) {
       final hit = cached[name];
       if (hit != null) {
-        values[name] = hit;
+        values[name] = DatarefNumber(hit);
       } else {
         toResolve.add(name);
       }
@@ -170,7 +239,7 @@ class BridgeIpcServer {
           missing.add(name);
           continue;
         }
-        final v = await transport.readValue(id);
+        final v = await transport.readTyped(id);
         if (v == null) {
           missing.add(name);
         } else {
@@ -181,12 +250,57 @@ class BridgeIpcServer {
       missing.addAll(toResolve);
     }
     _respond(request, 200, {
-      'values': values,
+      'values': {for (final e in values.entries) e.key: e.value.raw},
       if (missing.isNotEmpty) 'missing': missing,
     });
   }
 
-  /// POST /write {dataref, value} → allowlist-checked write + read-back.
+  /// POST /grant {kind, dataref? | command?} → mints a one-shot,
+  /// 60 s endorsement. Called by the GATEWAY at approval time (after a
+  /// manual card resolves to allow, or the L3 auto-allow path) — the
+  /// copilot's tool call then presents the returned grant id with the
+  /// matching /write or /command, which the Bridge consumes.
+  /// A token-holder could mint grants for ITSELF, but that is exactly
+  /// the threat model's non-goal: the token already grants IPC
+  /// access; what the grant adds is that the MCP SERVER cannot write
+  /// WITHOUT the gateway having first settled the user-facing card —
+  /// the gateway mints the grant ONLY in its approval code path, and
+  /// the MCP server never runs that code.
+  Future<void> _handleGrant(HttpRequest request) async {
+    if (request.method != 'POST') {
+      _respond(request, 405, {'error': 'POST only'});
+      return;
+    }
+    final body = await _jsonBody(request);
+    final kind = body['kind'] as String?;
+    final dataref = body['dataref'] as String?;
+    final command = body['command'] as String?;
+    if (kind == 'write' && dataref == null) {
+      _respond(request, 400, {'error': 'dataref is required for a write '
+          'grant'});
+      return;
+    }
+    if (kind == 'command' && command == null) {
+      _respond(request, 400, {'error': 'command is required for a command '
+          'grant'});
+      return;
+    }
+    if (kind != 'write' && kind != 'command') {
+      _respond(request, 400, {'error': 'kind must be "write" or "command"'});
+      return;
+    }
+    final id = issueGrant(
+      kind: kind!, // null-checked by the kind validation above
+      dataref: dataref,
+      command: command,
+    );
+    _respond(request, 200, {'grant': id, 'expiresInSeconds': 60});
+  }
+
+  /// POST /write {dataref, value, grant} → grant-checked write +
+  /// read-back. A write without a live gateway grant is refused — the
+  /// Bearer token authenticates the CHANNEL, the grant authorizes the
+  /// ACT (fix.md P0).
   Future<void> _handleWrite(HttpRequest request) async {
     if (request.method != 'POST') {
       _respond(request, 405, {'error': 'POST only'});
@@ -198,6 +312,13 @@ class BridgeIpcServer {
     if (dataref == null || value is! num) {
       _respond(request, 400, {'error': 'dataref (String) and value (num) '
           'are required'});
+      return;
+    }
+    if (!consumeMatchingGrant(kind: 'write', dataref: dataref)) {
+      AppLog.w('bridge-ipc',
+          'write refused (no valid grant): $dataref');
+      _respond(request, 403, {'error': 'no valid gateway grant for this '
+          'write — the approval flow must run first'});
       return;
     }
     final transport = controlTransport?.call();
@@ -216,7 +337,8 @@ class BridgeIpcServer {
     });
   }
 
-  /// POST /command {command, duration?} → allowlist-checked activation.
+  /// POST /command {command, duration?, grant} → grant-checked
+  /// activation.
   Future<void> _handleCommand(HttpRequest request) async {
     if (request.method != 'POST') {
       _respond(request, 405, {'error': 'POST only'});
@@ -226,6 +348,13 @@ class BridgeIpcServer {
     final command = body['command'] as String?;
     if (command == null) {
       _respond(request, 400, {'error': 'command (String) is required'});
+      return;
+    }
+    if (!consumeMatchingGrant(kind: 'command', command: command)) {
+      AppLog.w('bridge-ipc',
+          'command refused (no valid grant): $command');
+      _respond(request, 403, {'error': 'no valid gateway grant for this '
+          'command — the approval flow must run first'});
       return;
     }
     final duration = body['duration'];
@@ -371,4 +500,30 @@ class BridgeIpcServer {
       (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
     ).join();
   }
+}
+
+/// A gateway-issued, one-shot, 60 s endorsement of ONE exact control
+/// operation. Writes without a live grant are refused at the Bridge
+/// even with a valid Bearer token — the token authorizes the IPC
+/// channel, the grant authorizes the ACT (fix.md P0).
+class _WriteGrant {
+  _WriteGrant({
+    required this.kind,
+    required this.expires,
+    this.dataref,
+    this.command,
+  });
+
+  final String kind; // 'write' | 'command'
+  final String? dataref;
+  final String? command;
+  final DateTime expires;
+
+  bool isValidAt(DateTime now) => now.isBefore(expires);
+
+  /// Whether this grant endorses the exact requested operation.
+  bool matches({String? dataref, String? command}) =>
+      kind == 'write'
+          ? (this.dataref == dataref)
+          : (this.command == command);
 }

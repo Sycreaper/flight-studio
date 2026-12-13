@@ -108,6 +108,19 @@ void main() {
       await ipc.stop();
     });
 
+
+    Future<Map<String, dynamic>> grant(
+      BridgeIpcServer server, {
+      required String kind,
+      String? dataref,
+      String? command,
+    }) async =>
+        await _callRaw(server, '/grant', body: {
+          'kind': kind,
+          'dataref': ?dataref,
+          'command': ?command,
+        });
+
     Future<Map<String, dynamic>> call(
       String path, {
       Object? body,
@@ -153,15 +166,54 @@ void main() {
       expect((json['missing'] as List).single, 'sim/no/such/dataref');
     });
 
-    test('/write passes ANY dataref through (no allowlist refusal)',
+    test('/write without a gateway grant is refused (token is not '
+        'authorization)', () async {
+      transport.known['sim/cockpit2/radios/actuators/transponder_code'] = 77;
+      final res = await call('/write', body: {
+        'dataref': 'sim/cockpit2/radios/actuators/transponder_code',
+        'value': 1227,
+      });
+      expect(res['status'], 403);
+      expect((res['json'] as Map)['error'], contains('grant'));
+      expect(transport.writes, isEmpty); // never touched the sim
+    });
+
+    test('/write with a minted grant lands, and the grant is one-shot',
         () async {
       transport.known['sim/cockpit2/radios/actuators/transponder_code'] = 77;
+      // 1. Gateway mints the grant at approval time.
+      final minted = await grant(
+        ipc,
+        kind: 'write',
+        dataref: 'sim/cockpit2/radios/actuators/transponder_code',
+      );
+      expect(minted['status'], 200);
+      // 2. The tool call consumes it.
       final res = await call('/write', body: {
         'dataref': 'sim/cockpit2/radios/actuators/transponder_code',
         'value': 1227,
       });
       expect(res['status'], 200);
       expect(transport.writes.single.value, 1227);
+      // 3. A second write of the SAME target needs a NEW grant.
+      final again = await call('/write', body: {
+        'dataref': 'sim/cockpit2/radios/actuators/transponder_code',
+        'value': 1227,
+      });
+      expect(again['status'], 403);
+    });
+
+    test('a grant does not authorize a DIFFERENT dataref (exact match)',
+        () async {
+      transport.known['sim/a/ref'] = 1;
+      transport.known['sim/other/ref'] = 2;
+      await grant(ipc, kind: 'write', dataref: 'sim/a/ref');
+      final res = await call('/write', body: {
+        'dataref': 'sim/other/ref', // different target — refused
+        'value': 5,
+      });
+      expect(res['status'], 403);
+      expect(transport.writes, isEmpty);
     });
 
     test('/write of a read-only dataref surfaces the sim refusal', () async {
@@ -175,6 +227,7 @@ void main() {
       );
       await roIpc.start();
       addTearDown(roIpc.stop);
+      await grant(roIpc, kind: 'write', dataref: 'sim/x/readonly');
       final res = await _callRaw(
         roIpc,
         '/write',
@@ -184,10 +237,20 @@ void main() {
       expect((res['json'] as Map)['error'], contains('read-only'));
     });
 
-    test('/command without a sim link answers 503', () async {
+    test('/command without a grant answers 403; without a sim link '
+        'but WITH a grant answers 503', () async {
       final offline = BridgeIpcServer(store: store);
       await offline.start();
       addTearDown(offline.stop);
+      // Bare: grant gate fires BEFORE the transport check.
+      final bare = await _callRaw(
+        offline,
+        '/command',
+        body: {'command': 'sim/operation/pause'},
+      );
+      expect(bare['status'], 403);
+      // Minted but no sim: the transport check (503) is the answer.
+      await grant(offline, kind: 'command', command: 'sim/operation/pause');
       final res = await _callRaw(
         offline,
         '/command',
@@ -196,7 +259,8 @@ void main() {
       expect(res['status'], 503);
     });
 
-    test('/command allowlisted name activates', () async {
+    test('/command without a grant refused; with one it activates',
+        () async {
       final cmdTransport = FakeXPlaneTransport(
         knownCommands: {'sim/operation/pause': 9},
       );
@@ -206,6 +270,16 @@ void main() {
       );
       await cmdIpc.start();
       addTearDown(cmdIpc.stop);
+      // No grant → refused.
+      final bare = await _callRaw(
+        cmdIpc,
+        '/command',
+        body: {'command': 'sim/operation/pause'},
+      );
+      expect(bare['status'], 403);
+      expect(cmdTransport.commands, isEmpty);
+      // Mint → consumes.
+      await grant(cmdIpc, kind: 'command', command: 'sim/operation/pause');
       final res = await _callRaw(
         cmdIpc,
         '/command',

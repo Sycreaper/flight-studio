@@ -26,6 +26,12 @@ class FakeDeps implements ApprovalBridgeDeps {
         return this.turn;
     }
 
+    readonly grants: Array<{kind: string; target: string}> = [];
+
+    grantControl(kind: "write" | "command", target: string): void {
+        this.grants.push({kind, target});
+    }
+
     approvals(): ApprovalPort | null {
         return this.port;
     }

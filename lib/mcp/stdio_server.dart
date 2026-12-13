@@ -128,9 +128,9 @@ class McpStdioServer {
       final result = await toolServer.invoke(tool, args);
       _respond(id, {
         'content': [
-          {'type': 'text', 'text': result},
+          {'type': 'text', 'text': result.text},
         ],
-        'isError': false,
+        'isError': result.isError,
       });
     } on Object catch (e) {
       // Tool failures are RESULTS (isError), not protocol errors — and

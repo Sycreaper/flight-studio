@@ -8,6 +8,7 @@ import '../../core/logging/app_log.dart';
 import '../../data/ai/gateway_client.dart';
 import '../../data/ai/gateway_process.dart';
 import '../../data/settings/api_key_entry.dart';
+import '../../sim/bridge/bridge_service.dart';
 import '../../sim/sim_connection_service.dart';
 import '../../sim/simulator_connector.dart';
 
@@ -265,11 +266,14 @@ class ChatSession extends ChangeNotifier {
   /// never guess).
   String? _turnContext() {
     final link = SimConnectionService.instance.state;
+    final aircraft = BridgeService.instance.store.aircraftName;
     final lines = <String>[
       'Simulator context:',
       '- Simulator: X-Plane',
       '- Connection: ${link.name}'
           '${link == SimConnectionState.connected ? ' (telemetry live)' : ''}',
+      if (aircraft != null && aircraft.isNotEmpty)
+        '- Aircraft: $aircraft',
       'Tool usage:',
       '- Use get_sim_state for basic flight status.',
       '- Use sim_search to discover unknown datarefs or commands '

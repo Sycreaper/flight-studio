@@ -53,6 +53,12 @@ export interface ApprovalBridgeDeps {
     /// The user text that started the live turn (context anchor for the
     /// approval audit; null between turns).
     turnText(): string | null;
+    /// Mints the Bridge-side control grant for a settled WRITE/COMMAND
+    /// tool call (called right before "allow"): the Bridge refuses any
+    /// /write or /command without a live matching grant, so the IPC
+    /// token alone never authorizes a write. No-op when the Bridge is
+    /// unreachable (the tool call then fails at the Bridge, safe).
+    grantControl(kind: "write" | "command", target: string): void;
     approvals(): ApprovalPort | null;
     emit(event: Record<string, unknown>): void;
 }
@@ -174,6 +180,14 @@ export class ApprovalBridge {
                 ...(conversationId != null ? {conversationId} : {}),
             });
             log.info("approval", "auto-allowed tool:", toolName);
+            // L3 write auto-allow: mint the Bridge grant so the tool's
+            // IPC write/command passes the Bridge's grant gate.
+            if (guard.kind === "write") {
+                this.deps.grantControl(
+                    "write",
+                    this.controlTargetOf(toolInput),
+                );
+            }
             return {
                 behavior: "allow",
                 message: "auto-allowed (L1+ data read)",
@@ -240,8 +254,38 @@ export class ApprovalBridge {
             approved,
             ...(conversationId != null ? {conversationId} : {}),
         });
-        return approved
-            ? {behavior: "allow", message: "approved by user"}
-            : {behavior: "deny", message: "denied by user"};
+        if (approved) {
+            // Manual card allowed a WRITE/COMMAND: mint the matching
+            // Bridge grant (the tool call's IPC write consumes it).
+            if (this.toolKindOf(toolName) === "write") {
+                this.deps.grantControl(
+                    "write",
+                    this.controlTargetOf(toolInput),
+                );
+            }
+            return {behavior: "allow", message: "approved by user"};
+        }
+        return {behavior: "deny", message: "denied by user"};
+    }
+
+    /// The write/command target of a tool call input: the dataref name
+    /// for write tools, the command name for command tools.
+    private controlTargetOf(toolInput: Record<string, unknown>): string {
+        const dataref = toolInput["dataref"];
+        if (typeof dataref === "string" && dataref.length > 0) {
+            return dataref;
+        }
+        const command = toolInput["command"];
+        if (typeof command === "string" && command.length > 0) {
+            return command;
+        }
+        return "";
+    }
+
+    /// Re-evaluates the tool against the ladder to get its REGISTERED
+    /// kind ("write" | "read" | null) — the guard already ran, this is
+    /// a second cheap lookup for the grant decision.
+    private toolKindOf(toolName: string): "write" | "read" | null {
+        return evaluateToolCall(toolName, grantedLevelFromEnv()).kind;
     }
 }

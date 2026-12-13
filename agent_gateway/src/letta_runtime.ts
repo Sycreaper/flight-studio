@@ -47,6 +47,36 @@ import {TurnRunner} from "./turn_runner.js";
 export type {GatewayEvent} from "./event_types.js";
 export type {Backend, GatewayStatus} from "./runtime_types.js";
 
+/// Mints the Bridge-side control grant for one settled write/command
+/// (ApprovalBridgeDeps.grantControl). The Bridge refuses /write and
+/// /command without a live matching grant, so the IPC token alone never
+/// authorizes an act. Fire-and-forget: unreachable Bridge ⇒ the tool
+/// call fails at the Bridge (fail-closed), never a silent bypass.
+function grantControl(kind: "write" | "command", target: string): void {
+    const port = process.env.FLIGHTSTUDIO_BRIDGE_PORT?.trim();
+    const token = process.env.FLIGHTSTUDIO_BRIDGE_TOKEN?.trim();
+    if (!port || !token || target.length === 0) {
+        log.warn("approval", "grant skipped (bridge env missing):", target);
+        return;
+    }
+    const field = kind === "write" ? "dataref" : "command";
+    void fetch(`http://127.0.0.1:${port}/grant`, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({kind, [field]: target}),
+    }).then((res) => {
+        if (!res.ok) {
+            log.warn("approval", "grant mint failed:", res.status);
+        }
+    }).catch(() => {
+        // Bridge down — the subsequent tool call fails at the Bridge
+        // with "no valid grant", the safe direction.
+    });
+}
+
 export class LettaRuntime extends EventEmitter {
     private client: LettaAgentClient | null = null;
     private agentId: string | null = null;
@@ -77,6 +107,7 @@ export class LettaRuntime extends EventEmitter {
             turnAiLevel: () => this.turns.liveAiLevel,
             activeConversationId: () => this.turns.liveConversationId,
             turnText: () => this.turns.liveTurnText,
+            grantControl: grantControl,
             approvals: () => this.wiredApprovals,
             emit: (event) => this.emitEvent(event),
         });

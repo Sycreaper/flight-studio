@@ -56,7 +56,10 @@ jobs:
       # Audit production deps against the official registry (npmmirror does
       # not implement the audit endpoint). Gate on HIGH+ — the remaining
       # moderates are glob/minimatch nested inside @letta-ai/letta-code with
-      # no upstream fix; they clear when Letta bumps them.
+      # no upstream fix; they clear when Letta bumps them. The cross-spawn
+      # critical (GHSA-ghv9-86vm-4v8m and related) is pinned to 7.1.2 in the
+      # lockfile, with a package.json `overrides` backstop keeping future
+      # re-resolutions on the patched line.
       - name: Audit production dependencies (high+)
         run: npm audit --omit=dev --audit-level=high --registry=https://registry.npmjs.org
 

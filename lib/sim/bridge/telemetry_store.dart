@@ -32,6 +32,10 @@ class TelemetryStore extends ChangeNotifier {
   /// Latest converted telemetry snapshot (null while disconnected).
   SimTelemetry? get latest => _latest;
 
+  /// The current aircraft's display name (from the connector's identity
+  /// read; null before the first flight loads).
+  String? get aircraftName => _latest?.aircraftName;
+
   /// Raw dataref name→value map of the accumulated stream.
   Map<String, num> get rawValues => Map.unmodifiable(_raw);
 

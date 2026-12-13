@@ -7,6 +7,7 @@ import 'package:sqlite3/sqlite3.dart';
 import '../data/navdata/airport_details.dart';
 import '../data/weather/weather_service.dart';
 import 'audit_log.dart';
+import 'mcp_tool_result.dart';
 
 /// FlightStudio safety ladder — how much of the app an AI tool may touch.
 ///
@@ -63,7 +64,7 @@ class CoreTool {
   /// the user's granted level.
   final int level;
 
-  final Future<String> Function(Map<String, dynamic> args) execute;
+  final Future<McpToolResult> Function(Map<String, dynamic> args) execute;
 }
 
 /// Owns the read-only navdata connection and builds the FlightStudio Core
@@ -300,12 +301,18 @@ class CoreToolServer {
   /// Wraps an execution with the audit trail. Fails closed for tools at
   /// L2 or above when the audit trail itself is unavailable — an
   /// unaudited write (or app-state read) must never silently run.
-  Future<String> invoke(CoreTool tool, Map<String, dynamic> args) async {
+  /// Executes one tool with the audit trail; failures come back as
+  /// `McpToolResult.error` (machine-distinguishable) instead of
+  /// throwing through the stdio layer. Fails closed for tools at
+  /// L2 or above when the audit trail itself is unavailable.
+  Future<McpToolResult> invoke(CoreTool tool, Map<String, dynamic> args) async {
     if (tool.level >= SafetyLevel.appStateRead &&
         !_audit.isAvailable) {
-      return 'Tool "${tool.name}" (L${tool.level}) requires the audit '
-          'trail, which is unavailable — refusing to run. '
-          'Restart the app or check mcp-audit.sqlite.';
+      return McpToolResult.error(
+        'Tool "${tool.name}" (L${tool.level}) requires the audit '
+        'trail, which is unavailable — refusing to run. '
+        'Restart the app or check mcp-audit.sqlite.',
+      );
     }
     final sw = Stopwatch()..start();
     try {
@@ -315,8 +322,8 @@ class CoreToolServer {
         tool: tool.name,
         level: tool.level,
         args: args,
-        ok: true,
-        resultSummary: result,
+        ok: !result.isError,
+        resultSummary: result.text,
         duration: sw.elapsed,
       );
       return result;
@@ -330,22 +337,22 @@ class CoreToolServer {
         resultSummary: 'error: $e',
         duration: sw.elapsed,
       );
-      rethrow;
+      return McpToolResult.error('error: $e');
     }
   }
 
   // ── get_airport_data ──────────────────────────────────────────────────────
 
-  Future<String> _getAirportData(Map<String, dynamic> args) async {
+  Future<McpToolResult> _getAirportData(Map<String, dynamic> args) async {
     final icao = (args['icao'] as String? ?? '').trim().toUpperCase();
     if (!RegExp(r'^[A-Z0-9]{2,6}$').hasMatch(icao)) {
-      return 'Invalid ICAO: "$icao"';
+      return McpToolResult.ok('Invalid ICAO: "$icao"');
     }
     final db = _open();
     if (db == null) {
-      return 'Navdata database unavailable '
+      return McpToolResult.error('Navdata database unavailable '
           '${navdataDbPath.isEmpty ? '(no path configured)' : '($navdataDbPath)'}. '
-          'Import navigation data first.';
+          'Import navigation data first.');
     }
 
     final row = _single(
@@ -355,7 +362,7 @@ class CoreToolServer {
       [icao],
     );
     if (row == null) {
-      return 'No airport found for ICAO $icao in the navdata database.';
+      return McpToolResult.ok('No airport found for ICAO $icao in the navdata database.');
     }
 
     final runways = db.select(
@@ -437,7 +444,7 @@ class CoreToolServer {
       if (weather.metar != null) b.writeln('METAR: ${weather.metar}');
       if (weather.taf != null) b.writeln('TAF: ${weather.taf}');
     }
-    return b.toString().trim();
+    return McpToolResult.ok(b.toString().trim());
   }
 
   Row? _single(
@@ -478,15 +485,15 @@ class CoreToolServer {
     return ('http://127.0.0.1:$port', '', token);
   }
 
-  Future<String> _simRead(Map<String, dynamic> args) async {
+  Future<McpToolResult> _simRead(Map<String, dynamic> args) async {
     final (base, missing, token) = _bridgeEndpoint();
-    if (base == null) return missing;
+    if (base == null) return McpToolResult.error(missing);
     final names = (args['datarefs'] as List?)
             ?.whereType<String>()
             .take(32)
             .toList() ??
         const <String>[];
-    if (names.isEmpty) return 'datarefs: list at least one name.';
+    if (names.isEmpty) return McpToolResult.ok('datarefs: list at least one name.');
     try {
       final res = await _bridgeRest.post<Map<String, dynamic>>(
         '$base/read',
@@ -520,19 +527,19 @@ class CoreToolServer {
         }
         b.writeln('(Use sim_search to find the correct name.)');
       }
-      return b.toString().trim();
+      return McpToolResult.ok(b.toString().trim());
     } on DioException catch (e) {
-      return 'Bridge read failed: ${e.response?.statusCode ?? e.message}';
+      return McpToolResult.ok('Bridge read failed: ${e.response?.statusCode ?? e.message}');
     }
   }
 
-  Future<String> _simWrite(Map<String, dynamic> args) async {
+  Future<McpToolResult> _simWrite(Map<String, dynamic> args) async {
     final (base, missing, token) = _bridgeEndpoint();
-    if (base == null) return missing;
+    if (base == null) return McpToolResult.error(missing);
     final dataref = args['dataref'] as String?;
     final value = args['value'];
     if (dataref == null || value is! num) {
-      return 'dataref (String) and value (number) are required.';
+      return McpToolResult.ok('dataref (String) and value (number) are required.');
     }
     try {
       final res = await _bridgeRest.post<Map<String, dynamic>>(
@@ -544,9 +551,10 @@ class CoreToolServer {
         ),
       );
       final data = res.data ?? const <String, dynamic>{};
-      return '${data['ok'] ?? data['error'] ?? 'unknown outcome'}';
+      return McpToolResult.ok(
+        '${data['ok'] ?? data['error'] ?? 'unknown outcome'}');
     } on DioException catch (e) {
-      return 'Bridge write failed: ${e.response?.statusCode ?? e.message}';
+      return McpToolResult.ok('Bridge write failed: ${e.response?.statusCode ?? e.message}');
     }
   }
 
@@ -586,11 +594,11 @@ class CoreToolServer {
     return out;
   }
 
-  Future<String> _simSearch(Map<String, dynamic> args) async {
+  Future<McpToolResult> _simSearch(Map<String, dynamic> args) async {
     final (base, missing, token) = _bridgeEndpoint();
-    if (base == null) return missing;
+    if (base == null) return McpToolResult.error(missing);
     final query = (args['query'] ?? '').toString().trim();
-    if (query.isEmpty) return 'query: give keywords to search for.';
+    if (query.isEmpty) return McpToolResult.ok('query: give keywords to search for.');
     try {
       final res = await _bridgeRest.post<Map<String, dynamic>>(
         '$base/catalog/search',
@@ -604,9 +612,10 @@ class CoreToolServer {
       );
       final results = (res.data?['results'] as List?) ?? const [];
       if (results.isEmpty) {
-        return 'No catalog match for "$query". Try different keywords or '
+        return McpToolResult.ok(
+            'No catalog match for "$query". Try different keywords or '
             'the feature may use an aircraft-specific dataref '
-            '(search with available_only=true while the sim runs).';
+            '(search with available_only=true while the sim runs).');
       }
       final hasMore = res.data?['has_more'] == true;
       final b = StringBuffer('## Catalog results for "$query"');
@@ -624,17 +633,17 @@ class CoreToolServer {
         b.writeln();
         b.writeln('(more results exist — refine the query)');
       }
-      return b.toString().trim();
+      return McpToolResult.ok(b.toString().trim());
     } on DioException catch (e) {
-      return 'Catalog search failed: ${e.response?.statusCode ?? e.message}';
+      return McpToolResult.ok('Catalog search failed: ${e.response?.statusCode ?? e.message}');
     }
   }
 
-  Future<String> _simDescribe(Map<String, dynamic> args) async {
+  Future<McpToolResult> _simDescribe(Map<String, dynamic> args) async {
     final (base, missing, token) = _bridgeEndpoint();
-    if (base == null) return missing;
+    if (base == null) return McpToolResult.error(missing);
     final name = (args['name'] ?? '').toString().trim();
-    if (name.isEmpty) return 'name is required.';
+    if (name.isEmpty) return McpToolResult.ok('name is required.');
     try {
       final res = await _bridgeRest.post<Map<String, dynamic>>(
         '$base/catalog/describe',
@@ -650,9 +659,9 @@ class CoreToolServer {
       final data = res.data ?? const <String, dynamic>{};
       if (res.statusCode == 404) {
         final suggestions = (data['suggestions'] as List?) ?? const [];
-        return 'Unknown name "$name".'
+        return McpToolResult.ok('Unknown name "$name".'
             '${suggestions.isEmpty ? '' : ' Did you mean: '
-                '${suggestions.join(', ')}?'}';
+                '${suggestions.join(', ')}?'}');
       }
       final b = StringBuffer('## ${data['kind']} `'
           '${data['name']}`');
@@ -672,19 +681,20 @@ class CoreToolServer {
       if (data['description'] != null) {
         b.writeln('- Description: ${data['description']}');
       }
-      return b.toString().trim();
+      return McpToolResult.ok(b.toString().trim());
     } on DioException catch (e) {
-      return 'Catalog describe failed: ${e.response?.statusCode ?? e.message}';
+      return McpToolResult.ok('Catalog describe failed: ${e.response?.statusCode ?? e.message}');
     }
   }
 
-  Future<String> _sendSimCommand(Map<String, dynamic> args) async {
+  Future<McpToolResult> _sendSimCommand(Map<String, dynamic> args) async {
     final (base, missing, token) = _bridgeEndpoint();
-    if (base == null) return missing;
+    if (base == null) return McpToolResult.error(missing);
     final command = (args['command'] ?? '').toString().trim();
     if (command.isEmpty) {
-      return 'command is required — find exact names with sim_search '
-          '(kind: command).';
+      return McpToolResult.error(
+          'command is required — find exact names with sim_search '
+          '(kind: command).');
     }
     try {
       final res = await _bridgeRest.post<Map<String, dynamic>>(
@@ -699,19 +709,21 @@ class CoreToolServer {
         ),
       );
       final data = res.data ?? const <String, dynamic>{};
-      return '${data['ok'] ?? data['error'] ?? 'unknown outcome'}';
+      return McpToolResult.ok(
+        '${data['ok'] ?? data['error'] ?? 'unknown outcome'}');
     } on DioException catch (e) {
-      return 'Command failed: ${e.response?.statusCode ?? e.message}';
+      return McpToolResult.ok('Command failed: ${e.response?.statusCode ?? e.message}');
     }
   }
 
-  Future<String> _getSimState(Map<String, dynamic> args) async {
+  Future<McpToolResult> _getSimState(Map<String, dynamic> args) async {
     final port = Platform.environment['FLIGHTSTUDIO_BRIDGE_PORT']?.trim();
     final token = Platform.environment['FLIGHTSTUDIO_BRIDGE_TOKEN']?.trim();
     if (port == null || port.isEmpty || token == null || token.isEmpty) {
-      return 'Simulator state is unavailable: the FlightStudio app is not '
+      return McpToolResult.error(
+          'Simulator state is unavailable: the FlightStudio app is not '
           'running (it hosts the telemetry Bridge). Start the Flight Studio '
-          'desktop app and connect the simulator there.';
+          'desktop app and connect the simulator there.');
     }
     try {
       final res = await _bridgeRest.get<Map<String, dynamic>>(
@@ -719,20 +731,26 @@ class CoreToolServer {
         options: Options(headers: {'Authorization': 'Bearer $token'}),
       );
       final data = res.data;
-      if (data == null) return 'Simulator state unavailable.';
+      if (data == null) return McpToolResult.ok('Simulator state unavailable.');
       final linkState = '${data['state'] ?? ''}';
       if (linkState != 'connected') {
-        return 'Simulator is not connected (state: $linkState). Connect '
-            'it in the Flight Studio app (Settings → Simulator).';
+        return McpToolResult.ok(
+            'Simulator is not connected (state: $linkState). Connect '
+            'it in the Flight Studio app (Settings → Simulator).');
       }
       final t = data['telemetry'];
       if (t is! Map) {
-        return 'Simulator is connected but no flight is loaded yet — '
-            'datarefs appear once a flight starts.';
+        return McpToolResult.ok(
+            'Simulator is connected but no flight is loaded yet — '
+            'datarefs appear once a flight starts.');
       }
       final raw = data['raw'];
       final b = StringBuffer('## Aircraft state');
       b.writeln();
+      final aircraft = data['aircraftName'];
+      if (aircraft != null && '$aircraft'.isNotEmpty) {
+        b.writeln('- Aircraft: $aircraft');
+      }
       b.writeln('- Position: ${t['latitude']}, ${t['longitude']}');
       b.writeln('- Altitude: ${t['altitudeFt']} ft MSL'
           ' · AGL ${t['altitudeAglFt'] ?? '—'} ft');
@@ -753,19 +771,19 @@ class CoreToolServer {
         b.writeln('- Raw datarefs: ${raw.length} values available '
             '(the sim_read tool lands next for arbitrary access)');
       }
-      return b.toString().trim();
+      return McpToolResult.ok(b.toString().trim());
     } on DioException catch (e) {
-      return 'Simulator state read failed: '
-          '${e.response?.statusCode ?? e.message}';
+      return McpToolResult.error('Simulator state read failed: '
+          '${e.response?.statusCode ?? e.message}');
     }
   }
 
   // ── charts_read ───────────────────────────────────────────────────────────
 
-  Future<String> _chartsRead(Map<String, dynamic> args) async {
+  Future<McpToolResult> _chartsRead(Map<String, dynamic> args) async {
     final icao = (args['icao'] as String? ?? '').trim().toUpperCase();
     if (!RegExp(r'^[A-Z0-9]{2,6}$').hasMatch(icao)) {
-      return 'Invalid ICAO: "$icao"';
+      return McpToolResult.ok('Invalid ICAO: "$icao"');
     }
     try {
       final dio = Dio()
@@ -789,20 +807,20 @@ class CoreToolServer {
               '${cm['name'] ?? 'chart'} — ${cm['url'] ?? ''}');
         }
       }
-      return lines.isEmpty
+      return McpToolResult.ok(lines.isEmpty
           ? 'No charts found for $icao'
-          : 'Charts for $icao:\n${lines.join('\n')}';
+          : 'Charts for $icao:\n${lines.join('\n')}');
     } on Exception catch (e) {
-      return 'ChartFox request failed: $e';
+      return McpToolResult.ok('ChartFox request failed: $e');
     }
   }
 
   // ── weather_read ──────────────────────────────────────────────────────────
 
-  Future<String> _weatherRead(Map<String, dynamic> args) async {
+  Future<McpToolResult> _weatherRead(Map<String, dynamic> args) async {
     final icao = (args['icao'] as String? ?? '').trim().toUpperCase();
     if (!RegExp(r'^[A-Z0-9]{4}$').hasMatch(icao)) {
-      return 'Invalid ICAO: "$icao"';
+      return McpToolResult.ok('Invalid ICAO: "$icao"');
     }
     try {
       final dio = Dio()
@@ -821,9 +839,10 @@ class CoreToolServer {
       } on Exception {
         // Keep the placeholder.
       }
-      return 'METAR $icao:\n${metar ?? '(none)'}\n\nTAF $icao:\n$taf';
+      return McpToolResult.ok(
+          'METAR $icao:\n${metar ?? '(none)'}\n\nTAF $icao:\n$taf');
     } on Exception catch (e) {
-      return 'Weather request failed: $e';
+      return McpToolResult.ok('Weather request failed: $e');
     }
   }
 
