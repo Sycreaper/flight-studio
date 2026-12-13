@@ -21,21 +21,25 @@ import 'telemetry_store.dart';
 /// this milestone; write/command endpoints land with ControlService):
 ///
 ///   GET /health   → {ok: true}
-///   GET /state    → the converted snapshot + raw values + link state
+///   GET /state    → the converted snapshot + raw values + link state +
+///                   session/aircraft epochs
 ///   GET /version  → {xplane: "12.4.3", api: "v3"}
-///   POST /read    {datarefs: [names]} → resolved values (store first,
-///                  REST for the rest via the [ControlTransportFactory])
-///   POST /write   {dataref, value} → allowlist-checked write + read-back
-///   POST /command {command, duration?} → allowlist-checked activation
+///   POST /read    {datarefs: [names]} → resolved values + per-name
+///                  catalog metadata (units/type/writability), merged
+///                  in ONE round-trip (store first, REST for the rest)
+///   POST /write   {dataref, value} → catalog-validated write with a
+///                  stability-window read-back (structured outcome)
+///   POST /command {command, duration?} → grant-checked activation
 ///
-/// WRITE/COMMAND endpoints consult the Bridge allowlist (ControlService)
-/// and are additionally nothing without the gateway's approval card —
-/// the two layers are complementary: the card asks the USER, the
-/// allowlist bounds what the user is ever asked for.
+/// WRITE/COMMAND endpoints additionally require a one-shot gateway
+/// GRANT minted at approval time — the two layers are complementary:
+/// the gateway's ladder asks the USER, the grant binds the approval to
+/// the exact operation + the current aircraft epoch.
 class BridgeIpcServer {
   BridgeIpcServer({
     required this.store,
     this.controlTransport,
+    this.epochSource,
   });
 
   final TelemetryStore store;
@@ -45,6 +49,11 @@ class BridgeIpcServer {
   /// so it never touches connector internals. Null → control endpoints
   /// answer "simulator not connected".
   final XPlaneTransport? Function()? controlTransport;
+
+  /// Link epochs for grant binding + /state reporting: session bumps on
+  /// every connect, aircraft bumps on identity changes. Null (tests,
+  /// early boot) → no epoch binding.
+  final ({int session, int aircraft})? Function()? epochSource;
 
   HttpServer? _server;
   String? _token;
@@ -80,6 +89,7 @@ class BridgeIpcServer {
       kind: kind,
       dataref: dataref,
       command: command,
+      aircraftEpoch: epochSource?.call()?.aircraft,
       expires: DateTime.now().add(const Duration(seconds: 60)),
     );
     // Bounded registry: drop expired entries opportunistically.
@@ -92,21 +102,28 @@ class BridgeIpcServer {
 
   /// Consumes the LIVE grant matching the exact requested operation, if
   /// any — the gateway mints it at approval time; the tool call that
-  /// follows has 60 s to match it (kind + dataref/command). One-shot:
-  /// the grant dies with this call either way. False → refuse.
+  /// follows has 60 s to match it (kind + dataref/command + the SAME
+  /// aircraft epoch — a grant minted for one aircraft dies when another
+  /// loads). One-shot: the grant dies with this call either way.
+  /// False → refuse.
   bool consumeMatchingGrant({
     required String kind,
     String? dataref,
     String? command,
   }) {
     final now = DateTime.now();
+    final currentAircraftEpoch = epochSource?.call()?.aircraft;
     final entries = _grants.entries.toList();
     for (final entry in entries) {
       final g = entry.value;
       _grants.remove(entry.key); // one-shot, consumed on inspection
       if (g.isValidAt(now) &&
           g.kind == kind &&
-          g.matches(dataref: dataref, command: command)) {
+          g.matches(
+            dataref: dataref,
+            command: command,
+            currentAircraftEpoch: currentAircraftEpoch,
+          )) {
         return true;
       }
     }
@@ -155,12 +172,17 @@ class BridgeIpcServer {
           _respond(request, 200, {'ok': true});
         case '/state':
           final t = store.latest;
+          final epochs = epochSource?.call();
           _respond(request, 200, {
             'state': store.state.name,
             if (store.xplaneVersion != null)
               'xplaneVersion': store.xplaneVersion,
             if (store.aircraftName != null)
               'aircraftName': store.aircraftName,
+            if (epochs != null) ...{
+              'sessionEpoch': epochs.session,
+              'aircraftEpoch': epochs.aircraft,
+            },
             if (t != null) 'telemetry': _telemetryJson(t),
             'raw': store.rawValues,
           });
@@ -249,9 +271,39 @@ class BridgeIpcServer {
     } else {
       missing.addAll(toResolve);
     }
+    // Catalog metadata merges HERE, in-process — one round-trip total.
+    // The old design made the MCP process call /catalog/describe per
+    // name (up to 32 extra IPC requests per sim_read); the Bridge owns
+    // the catalog, so it attaches units/types/writability itself and
+    // near-miss suggestions for unknown names.
+    final meta = <String, dynamic>{};
+    final suggestions = <String, dynamic>{};
+    for (final name in names) {
+      final entry =
+          CatalogService.instance.describe(name, kind: CatalogKind.dataref);
+      if (entry != null) {
+        meta[name] = {
+          if (entry.dataType != null) 'dataType': entry.dataType,
+          if (entry.writable != null) 'writable': entry.writable,
+          if (entry.unit != null) 'unit': entry.unit,
+          'available': entry.available,
+        };
+      }
+      if (values[name] == null && missing.contains(name)) {
+        final near = CatalogService.instance.suggest(
+          name,
+          kind: CatalogKind.dataref,
+        );
+        if (near.isNotEmpty) {
+          suggestions[name] = [for (final e in near) e.name];
+        }
+      }
+    }
     _respond(request, 200, {
       'values': {for (final e in values.entries) e.key: e.value.raw},
       if (missing.isNotEmpty) 'missing': missing,
+      if (meta.isNotEmpty) 'meta': meta,
+      if (suggestions.isNotEmpty) 'suggestions': suggestions,
     });
   }
 
@@ -331,9 +383,13 @@ class BridgeIpcServer {
       dataref,
       value,
     );
-    _respond(request, result is ControlOk ? 200 : 403, {
+    _respond(request, result.isSuccess ? 200 : 403, {
+      'outcome': result.outcome.wireName,
       if (result is ControlOk) 'ok': result.message,
-      if (result is ControlFailure) 'error': result.reason,
+      if (result is ControlFailure) ...{
+        'error': result.message,
+        if (result.code != null) 'code': result.code,
+      },
     });
   }
 
@@ -368,9 +424,13 @@ class BridgeIpcServer {
       command,
       durationSeconds: duration is num ? duration.toDouble() : 0,
     );
-    _respond(request, result is ControlOk ? 200 : 403, {
+    _respond(request, result.isSuccess ? 200 : 403, {
+      'outcome': result.outcome.wireName,
       if (result is ControlOk) 'ok': result.message,
-      if (result is ControlFailure) 'error': result.reason,
+      if (result is ControlFailure) ...{
+        'error': result.message,
+        if (result.code != null) 'code': result.code,
+      },
     });
   }
 
@@ -383,9 +443,12 @@ class BridgeIpcServer {
 
   // ── Capability Catalog endpoints ────────────────────────────────────
 
-  /// POST /catalog/search {query, kind?, available_only?, limit?} —
-  /// ranked keyword results (the deterministic retrieval the copilot
-  /// uses instead of reading the 5600-line file).
+  /// POST /catalog/search {query, kind?, available_only?, purpose?,
+  /// limit?} — ranked keyword results (the deterministic retrieval the
+  /// copilot uses instead of reading the 5600-line file). With
+  /// purpose=control, documented read-only datarefs leave the write
+  /// candidate list and land in `feedback_candidates` instead — the
+  /// copilot must never be handed read-only refs as write targets.
   Future<void> _handleCatalogSearch(HttpRequest request) async {
     if (request.method != 'POST') {
       _respond(request, 405, {'error': 'POST only'});
@@ -404,6 +467,22 @@ class BridgeIpcServer {
     };
     final limitRaw = body['limit'];
     final limit = limitRaw is num ? limitRaw.toInt().clamp(1, 20) : 8;
+    if (body['purpose'] == 'control') {
+      final found = await CatalogService.instance.searchControl(
+        query,
+        availableOnly: body['available_only'] == true,
+        limit: limit,
+        transport: controlTransport?.call(),
+      );
+      _respond(request, 200, {
+        'results': [for (final e in found.results) _entryJson(e)],
+        'feedback_candidates': [
+          for (final e in found.feedback) _entryJson(e),
+        ],
+        'has_more': found.results.length == limit,
+      });
+      return;
+    }
     final results = await CatalogService.instance.search(
       query,
       kind: kind,
@@ -463,7 +542,8 @@ class BridgeIpcServer {
   static Map<String, dynamic> _telemetryJson(dynamic t) => {
         'latitude': (t.latitude as num).toDouble(),
         'longitude': (t.longitude as num).toDouble(),
-        'altitudeFt': (t.altitudeFt as num).toDouble(),
+        if (t.altitudeFt != null)
+          'altitudeFt': (t.altitudeFt as num).toDouble(),
         if (t.altitudeAglFt != null) 'altitudeAglFt': t.altitudeAglFt,
         if (t.groundSpeedKt != null) 'groundSpeedKt': t.groundSpeedKt,
         if (t.indicatedAirspeedKt != null)
@@ -505,25 +585,39 @@ class BridgeIpcServer {
 /// A gateway-issued, one-shot, 60 s endorsement of ONE exact control
 /// operation. Writes without a live grant are refused at the Bridge
 /// even with a valid Bearer token — the token authorizes the IPC
-/// channel, the grant authorizes the ACT (fix.md P0).
+/// channel, the grant authorizes the ACT (fix.md P0). The grant is
+/// stamped with the AIRCRAFT epoch at mint time; a different aircraft
+/// loading before the act invalidates it.
 class _WriteGrant {
   _WriteGrant({
     required this.kind,
     required this.expires,
     this.dataref,
     this.command,
+    this.aircraftEpoch,
   });
 
   final String kind; // 'write' | 'command'
   final String? dataref;
   final String? command;
+
+  /// Aircraft epoch at mint time (null when no epoch source is wired —
+  /// tests, early boot). Null always matches null.
+  final int? aircraftEpoch;
+
   final DateTime expires;
 
   bool isValidAt(DateTime now) => now.isBefore(expires);
 
-  /// Whether this grant endorses the exact requested operation.
-  bool matches({String? dataref, String? command}) =>
-      kind == 'write'
+  /// Whether this grant endorses the exact requested operation on the
+  /// same aircraft it was minted for.
+  bool matches({
+    String? dataref,
+    String? command,
+    int? currentAircraftEpoch,
+  }) =>
+      aircraftEpoch == currentAircraftEpoch &&
+      (kind == 'write'
           ? (this.dataref == dataref)
-          : (this.command == command);
+          : (this.command == command));
 }

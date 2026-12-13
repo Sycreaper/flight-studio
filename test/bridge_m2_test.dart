@@ -14,44 +14,79 @@ import 'package:flight_studio/sim/xplane/xplane_web_client.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  // No real clock time: the stability window's sample spacing is
+  // injected as a no-op so tests run instantly.
+  ControlService controls() => ControlService(sleeper: (_) async {});
+
   group('ControlService (policy v6 — no content allowlist)', () {
     test('writeDataref: any name goes through when the transport accepts',
         () async {
       final transport = FakeXPlaneTransport(
         known: {'sim/cockpit2/radios/actuators/transponder_code': 77},
       );
-      final result = await ControlService().writeDataref(
+      final result = await controls().writeDataref(
         transport,
         'sim/cockpit2/radios/actuators/transponder_code',
         1227,
       );
-      // No allowlist refusal — the write lands (the USER'S approval on
-      // the gateway card is the gate now).
+      // No allowlist refusal — the write lands and HOLDS: verified.
       expect(result, isA<ControlOk>());
+      expect(result.outcome, ControlOutcome.verified);
       expect(transport.writes.single.value, 1227);
     });
 
-    test('writeDataref: read-back mismatch surfaces a failure', () async {
+    test('writeDataref: read-back settling elsewhere surfaces '
+        'value_mismatch (never success)', () async {
       // The sim accepts but the aircraft manages the value itself.
       final transport = _RevertingTransport();
-      final result = await ControlService().writeDataref(
+      final result = await controls().writeDataref(
         transport,
         'sim/cockpit2/radios/actuators/com1_frequency_hz_833',
         // Write 118000; the aircraft reverts it to 121625.
         118000,
       );
       expect(result, isA<ControlFailure>());
-      expect((result as ControlFailure).reason, contains('read back'));
+      expect(result.outcome, ControlOutcome.valueMismatch);
+      expect((result as ControlFailure).reason, contains('settled at 121625'));
+      expect(result.code, 'VALUE_MISMATCH');
+    });
+
+    test('writeDataref: a DELAYED write still verifies (stable window '
+        'beats one-shot reads)', () async {
+      // First read lags (the sim applies the value late), then holds —
+      // the single-immediate-read design would have called this a
+      // mismatch.
+      final transport = _SlowLandingTransport();
+      final result = await controls().writeDataref(
+        transport,
+        'sim/cockpit2/radios/actuators/transponder_code',
+        1227,
+      );
+      expect(result, isA<ControlOk>());
+      expect(result.outcome, ControlOutcome.verified);
+    });
+
+    test('writeDataref: unreadable read-back is accepted_unverified',
+        () async {
+      final transport = _BlindReadbackTransport();
+      final result = await controls().writeDataref(
+        transport,
+        'sim/cockpit2/radios/actuators/transponder_code',
+        1227,
+      );
+      expect(result, isA<ControlOk>());
+      expect(result.outcome, ControlOutcome.acceptedUnverified);
     });
 
     test('writeDataref: unknown dataref name fails gracefully', () async {
       final transport = FakeXPlaneTransport();
-      final result = await ControlService().writeDataref(
+      final result = await controls().writeDataref(
         transport,
         'sim/cockpit2/no/such/dataref',
         1,
       );
       expect(result, isA<ControlFailure>());
+      expect(result.outcome, ControlOutcome.notAvailable);
       expect((result as ControlFailure).reason, contains('not available'));
     });
 
@@ -60,11 +95,12 @@ void main() {
         apiVersion: 'v1',
         knownCommands: {'sim/operation/pause': 9},
       );
-      final result = await ControlService().activateCommand(
+      final result = await controls().activateCommand(
         transport,
         'sim/operation/pause',
       );
       expect(result, isA<ControlFailure>());
+      expect(result.outcome, ControlOutcome.unsupported);
       expect((result as ControlFailure).reason, contains('12.1.4'));
       expect(transport.commands, isEmpty);
     });
@@ -74,11 +110,13 @@ void main() {
       final transport = FakeXPlaneTransport(
         knownCommands: {'sim/operation/pause': 9},
       );
-      final result = await ControlService().activateCommand(
+      final result = await controls().activateCommand(
         transport,
         'sim/operation/pause',
       );
+      // Commands have no read-back — accepted_unverified by design.
       expect(result, isA<ControlOk>());
+      expect(result.outcome, ControlOutcome.acceptedUnverified);
       expect(transport.commands.single.id, 9);
     });
   });
@@ -288,6 +326,83 @@ void main() {
       expect(res['status'], 200);
       expect(cmdTransport.commands.single.id, 9);
     });
+
+    test('/write responses carry the structured outcome', () async {
+      transport.known['sim/x/ref'] = 1;
+      await grant(ipc, kind: 'write', dataref: 'sim/x/ref');
+      final res = await call('/write', body: {'dataref': 'sim/x/ref', 'value': 5});
+      expect(res['status'], 200);
+      final json = res['json'] as Map<String, dynamic>;
+      expect(json['outcome'], 'verified');
+      // A mismatch surfaces outcome + code, not a bare error string.
+      final roTransport = _RevertingTransport();
+      final roIpc = BridgeIpcServer(
+        store: store,
+        controlTransport: () => roTransport,
+      );
+      await roIpc.start();
+      addTearDown(roIpc.stop);
+      await grant(roIpc, kind: 'write', dataref: 'sim/cockpit2/radios/actuators/com1_frequency_hz_833');
+      final bad = await _callRaw(
+        roIpc,
+        '/write',
+        body: {
+          'dataref': 'sim/cockpit2/radios/actuators/com1_frequency_hz_833',
+          'value': 118000,
+        },
+      );
+      expect(bad['status'], 403);
+      final badJson = bad['json'] as Map<String, dynamic>;
+      expect(badJson['outcome'], 'value_mismatch');
+      expect(badJson['code'], 'VALUE_MISMATCH');
+    });
+
+    test('a grant minted for one aircraft dies when another loads '
+        '(epoch binding)', () async {
+      var aircraftEpoch = 3;
+      final epochTransport = FakeXPlaneTransport(known: {'sim/x/ref': 1});
+      final epochIpc = BridgeIpcServer(
+        store: store,
+        controlTransport: () => epochTransport,
+        epochSource: () => (session: 1, aircraft: aircraftEpoch),
+      );
+      await epochIpc.start();
+      addTearDown(epochIpc.stop);
+      // Mint under aircraft epoch 3, consume — fine.
+      await grant(epochIpc, kind: 'write', dataref: 'sim/x/ref');
+      final ok = await _callRaw(
+        epochIpc,
+        '/write',
+        body: {'dataref': 'sim/x/ref', 'value': 5},
+      );
+      expect(ok['status'], 200);
+      // A new flight loads ANOTHER aircraft mid-window — the pending
+      // grant must not authorize a write into the new aircraft.
+      await grant(epochIpc, kind: 'write', dataref: 'sim/x/ref');
+      aircraftEpoch = 4;
+      final dead = await _callRaw(
+        epochIpc,
+        '/write',
+        body: {'dataref': 'sim/x/ref', 'value': 6},
+      );
+      expect(dead['status'], 403);
+      expect(epochTransport.writes, hasLength(1)); // second never landed
+    });
+
+    test('/state reports the link epochs when a source is wired',
+        () async {
+      final epochIpc = BridgeIpcServer(
+        store: store,
+        epochSource: () => (session: 7, aircraft: 2),
+      );
+      await epochIpc.start();
+      addTearDown(epochIpc.stop);
+      final res = await _callRaw(epochIpc, '/state');
+      expect(res['status'], 200);
+      final json = res['json'] as Map<String, dynamic>;
+      expect(json['sessionEpoch'], 7);
+      expect(json['aircraftEpoch'], 2);
+    });
   });
 }
 
@@ -304,6 +419,29 @@ class _RevertingTransport extends FakeXPlaneTransport {
 
   @override
   Future<num?> readValue(int id) async => 121625; // stays at the old value
+}
+
+/// Transport whose value lands DELAYED: the first read-back still shows
+/// the old value, later reads show the written one — the stability
+/// window must still call it verified.
+class _SlowLandingTransport extends FakeXPlaneTransport {
+  _SlowLandingTransport()
+      : super(known: {'sim/cockpit2/radios/actuators/transponder_code': 77});
+
+  var _reads = 0;
+
+  @override
+  Future<num?> readValue(int id) async =>
+      _reads++ == 0 ? 121625 : super.readValue(id);
+}
+
+/// Transport that accepts writes but can never read values back.
+class _BlindReadbackTransport extends FakeXPlaneTransport {
+  _BlindReadbackTransport()
+      : super(known: {'sim/cockpit2/radios/actuators/transponder_code': 77});
+
+  @override
+  Future<num?> readValue(int id) async => null;
 }
 
 Future<Map<String, dynamic>> _callRaw(

@@ -162,6 +162,33 @@ class CatalogService extends ChangeNotifier {
     );
   }
 
+  /// CONTROL-purpose search (see [CatalogSearch.searchControl]):
+  /// commands + not-documented-read-only datarefs as write candidates;
+  /// documented read-only matches split into the feedback list.
+  Future<({List<CatalogEntry> results, List<CatalogEntry> feedback})>
+      searchControl(
+    String query, {
+    bool availableOnly = false,
+    int limit = 8,
+    XPlaneTransport? transport,
+  }) async {
+    if (!_loaded) {
+      return (
+        results: const <CatalogEntry>[],
+        feedback: const <CatalogEntry>[],
+      );
+    }
+    if (availableOnly && !_runtimeMerged) {
+      await mergeRuntime(transport);
+    }
+    return _search.searchControl(
+      _entries,
+      query: query,
+      availableOnly: availableOnly,
+      limit: limit,
+    );
+  }
+
   /// Full metadata for one exact name (null when unknown).
   CatalogEntry? describe(String name, {CatalogKind? kind}) {
     for (final e in _entries) {

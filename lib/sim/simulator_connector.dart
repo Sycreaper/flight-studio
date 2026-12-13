@@ -8,21 +8,17 @@ enum SimConnectionState { disconnected, connecting, connected, error }
 
 /// One live telemetry snapshot streamed by a connected simulator.
 ///
-/// Minimal by design — Phase 4's UDP reader decides the real field set; the
-/// seam stays stable for plugins that bridge other simulators.
-@immutable
-/// One live telemetry snapshot from the connected simulator.
-///
 /// Field semantics follow X-Plane's Web API datarefs where applicable;
 /// connectors for other sims map onto the same shape. Everything beyond
-/// the five required fields is optional — panels render missing values
-/// as "—" (aircraft vary in what they expose).
+/// the two required position fields is optional — panels render missing
+/// values as "—" (aircraft vary in what they expose, and a missing
+/// value must never masquerade as a real zero).
 @immutable
 class SimTelemetry {
   const SimTelemetry({
     required this.latitude,
     required this.longitude,
-    required this.altitudeFt,
+    this.altitudeFt,
     this.groundSpeedKt,
     this.headingDeg,
     this.timestamp,
@@ -44,8 +40,9 @@ class SimTelemetry {
   final double latitude;
   final double longitude;
 
-  /// Barometric altitude above MSL, feet.
-  final double altitudeFt;
+  /// Barometric altitude above MSL, feet. NULL when the elevation
+  /// dataref has not reported — missing is not 0.
+  final double? altitudeFt;
   final double? groundSpeedKt;
 
   /// True heading, degrees.
@@ -109,9 +106,16 @@ abstract class SimulatorConnector {
   /// Disconnects from the simulator.
   Future<void> disconnect();
 
-  /// Sends a simulator-side command (e.g. a FlyWithLua `command_once`).
-  /// Returns whether the command was accepted by the link.
-  Future<bool> sendCommand(String command);
+  /// Monotonic counter incremented on every successful connect — the
+  /// session scope for anything keyed to this link (dataref ids,
+  /// grants, caches). Values from a previous session are stale by
+  /// definition.
+  int get sessionEpoch;
+
+  /// Monotonic counter incremented whenever the aircraft identity
+  /// changes (a different aircraft loaded). Grants and verifications
+  /// minted for one aircraft must not act on another.
+  int get aircraftEpoch;
 }
 
 /// Creates a fresh connector instance bound to one install.

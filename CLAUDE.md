@@ -55,6 +55,29 @@ CI (`.github/workflows/ci.yml`) runs flutter analyze+test, gateway build+test, a
 
 `docs/maintainers/` holds the BYOK postmortem (`byok-debugging.md`) — the nine-bug debugging history behind `provider_push.ts`; read it before changing the provider-push path.
 
+## Local reference data (developer machine)
+
+External reference material lives OUTSIDE the repo — never copy these projects into it. The paths below are machine-local documentation only; the app never hardcodes them (catalog paths resolve through settings).
+
+`D:\Resources\Repositories` — reference source trees (not git clones), all read for research; GPL/AGPL code is never copied into this MIT repo:
+
+| Directory | What it is / what it's read for |
+| --- | --- |
+| `MobiFlight-Connector` | MobiFlight Connector — HubHop preset parsing, X-Plane input/output action types, preconditions, modifiers, profiles. THE reference for the Action Engine's candidate-importer (PR 3) and the `presets.xplane.json` schema. |
+| `xplane-a333-panels` | Web-based MCDU/EFIS/FCU/RMP panels for the stock A330 — drives X-Plane's official Web API directly (`config/profiles/efis-a333.json`, `efis-toliss-airbus.json`). THE closest working example of FlightStudio's control design; BARO/FCU/radio mapping candidates. |
+| `simconnect-mcp` | MSFS SimConnect MCP server (AGPL) — cross-simulator tool design and per-aircraft catalog ideas; reference only, never code. |
+| `littlexpconnect` | Little Xpconnect — open-source X-Plane plugin receiving sim state for Little Navmap; UDP/data-source reference. |
+| `littlenavconnect` | Little Navconnect — the agent relaying flight-sim data between sim and Little Navmap. |
+| `littlenavmap` | Little Navmap — flight planning / navigation map (route rendering, airport model). |
+| `navdatareader` | CLI that imports a full simulator scenery database into SQLite (uses atools' fs/bgl + fs/db). |
+| `atools` | Qt static library behind the Little Navmap family — BGL reader, FS utilities. |
+| `atoolstest` | Test program for atools. |
+| `marble` | Stripped-down KDE Marble map library used by Little Navmap. |
+
+`D:\Resources\Softwares\X-Plane12` — the live X-Plane 12 install; its `Resources/plugins/DataRefs.txt` + `Commands.txt` feed the Capability Catalog (discovered via settings, never hardcoded).
+
+`assets/sim_catalogs/presets.xplane.json` — the HubHop community preset snapshot, **shipped with the repo** (version-controlled; provenance + license status in `assets/sim_catalogs/SOURCES.md`). Discovery data only, never a verified control target.
+
 ## Architecture
 
 Two codebases in one repo:
@@ -84,4 +107,4 @@ Gateway invariants worth knowing before editing:
 
 ## Status caveat
 
-Pre-alpha: X-Plane **telemetry works** over the sim's local Web API (12.1.1+; map marker, Aircraft panel, `get_sim_state` MCP tool) — version-negotiated (v1 fallback for 12.1.1, no capabilities endpoint), with in-flight-load dataref rediscovery and stale-value protection on sim exit. Simulator **commands** are NOT implemented (`sendCommand` returns false); MCP write tools (`set_com_frequency`, `send_sim_command`) are registered but not implemented. Keep README/docs honest — the project treats "honest docs" as a feature (see commit 6710873).
+Pre-alpha: X-Plane **telemetry works** over the sim's local Web API (12.1.1+; map marker, Aircraft panel, `get_sim_state` MCP tool) — version-negotiated (v1 fallback for 12.1.1, no capabilities endpoint), with in-flight-load dataref rediscovery and stale-value protection on sim exit. Simulator **commands work** over the v2+ REST API through the Bridge's grant-gated `/command`; `sim_write` / `send_sim_command` run end-to-end with catalog validation (documented read-only refused, int-type check) and three-state read-back. The Action Engine (semantic `sim_execute_action`) is planned, not built. Keep README/docs honest — the project treats "honest docs" as a feature (see commit 6710873).

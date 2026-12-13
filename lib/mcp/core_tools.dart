@@ -90,14 +90,18 @@ class CoreToolServer {
   }
 
   /// The FlightStudio Core tool registry.
-  /// Guidance suffix shared by the sim tools: program-first discovery.
-  /// The catalog files are NEVER surfaced to the AI — sim_search does
-  /// the retrieval deterministically.
+  /// Guidance suffix shared by the sim tools: program-first discovery,
+  /// but WITHOUT the forced search→describe chain — a known-accurate
+  /// name goes straight to the call (the audit's C01: every extra round
+  /// is another LLM turn). The catalog files are NEVER surfaced to the
+  /// AI — sim_search does the retrieval deterministically.
   static String get _catalogGuidance =>
-      ' Use sim_search to find/confirm the exact name (English or Chinese '
-      'keywords) and sim_describe for units before calling. Never guess '
-      'names; radio datarefs ending _hz_833 hold kHz channel numbers '
-      '(121625 = 121.625 MHz).';
+      ' Call sim_read/sim_write directly when the exact name is known. '
+      'Use sim_search only to DISCOVER unknown names (English or '
+      'Chinese keywords, purpose="control" when hunting a control '
+      'target); sim_describe only when a result lacks the metadata you '
+      'need. Never guess names; radio datarefs ending _hz_833 hold kHz '
+      'channel numbers (121625 = 121.625 MHz).';
 
   List<CoreTool> get tools => [
         CoreTool(
@@ -188,10 +192,15 @@ class CoreToolServer {
         ),
         CoreTool(
           name: 'sim_write',
-          description: 'Write one numeric X-Plane dataref. Any name is '
-              'writable at L2+ (the user approves each exact write on the '
-              'permission card); the value is read back to confirm. Radio '
-              'frequencies are kHz channel numbers '
+          description: 'Write one numeric X-Plane dataref. Writes are '
+              'validated against the official catalog first: documented '
+              'read-only datarefs are refused without touching the sim, '
+              'and int datarefs reject fractional values (writability of '
+              'an unknown name is still the user\'s approval to give). '
+              'The value is read back through a stability window — '
+              '"verified" means it held; "accepted (unverified)" and '
+              '"settled at X" mean the aircraft may manage the value '
+              'itself. Radio frequencies are kHz channel numbers '
               '(e.g. com1_frequency_hz_833 = 121625 for 121.625 MHz). '
               'Needs the AI level at L2 or L3. '
               '(写入数据/设置频率/自动驾驶).$_catalogGuidance',
@@ -214,8 +223,10 @@ class CoreToolServer {
           description: 'Search X-Plane datarefs and commands by keyword '
               '(English or Chinese) — THE way to find the exact name, unit, '
               'type and writability before using sim_read/sim_write/'
-              'send_sim_command. Returns a short ranked list. NEVER guess '
-              'names and never read raw catalog files '
+              'send_sim_command. Returns a short ranked list. With '
+              'purpose="control", documented read-only datarefs are listed '
+              'separately as feedback candidates instead of write targets. '
+              'NEVER guess names and never read raw catalog files '
               '(搜索数据/查指令/变量名).',
           schema: const {
             'type': 'object',
@@ -234,6 +245,13 @@ class CoreToolServer {
                 'type': 'boolean',
                 'description': 'Only entries the current flight actually '
                     'registered',
+              },
+              'purpose': {
+                'type': 'string',
+                'enum': ['control', 'observe', 'any'],
+                'description': '"control" ranks writable targets and moves '
+                    'known read-only matches to feedback_candidates; '
+                    'default "any" keeps the plain search',
               },
               'limit': {'type': 'number', 'description': 'Max results (1-20)'},
             },
@@ -503,15 +521,18 @@ class CoreToolServer {
       final data = res.data ?? const <String, dynamic>{};
       final values = data['values'] as Map? ?? const {};
       final notFound = data['missing'] as List? ?? const [];
-      // Units + near-miss suggestions come from the catalog endpoint —
-      // one round-trip for ALL names (the MCP process has no local
-      // catalog; the Bridge owns it).
-      final catalog = await _catalogLookup(base, token, names);
+      // Units/writability arrive IN the /read response — the Bridge
+      // owns the catalog and merges it in-process (one round-trip
+      // total; the old per-name /catalog/describe loop was the N+1
+      // the audit flagged).
+      final meta = data['meta'] as Map? ?? const {};
+      final suggestions = data['suggestions'] as Map? ?? const {};
       final b = StringBuffer('## Dataref values');
       b.writeln();
       for (final name in names) {
         final v = values[name];
-        final unit = catalog[name]?['unit'];
+        final m = meta[name];
+        final unit = m is Map ? m['unit'] : null;
         b.writeln('- $name = '
             '${v ?? '(unavailable in this flight)'}'
             '${unit == null ? '' : ' [$unit]'}');
@@ -520,9 +541,9 @@ class CoreToolServer {
         b.writeln();
         b.writeln('Unknown name(s): ${notFound.join(', ')}.');
         for (final name in notFound.take(3)) {
-          final suggested = catalog[name]?['suggestion'];
-          if (suggested is String && suggested.isNotEmpty) {
-            b.writeln('Did you mean `$suggested`?');
+          final s = suggestions[name];
+          if (s is List && s.isNotEmpty) {
+            b.writeln('Did you mean `$s.first`?');
           }
         }
         b.writeln('(Use sim_search to find the correct name.)');
@@ -551,47 +572,19 @@ class CoreToolServer {
         ),
       );
       final data = res.data ?? const <String, dynamic>{};
-      return McpToolResult.ok(
-        '${data['ok'] ?? data['error'] ?? 'unknown outcome'}');
+      final outcome = data['outcome'] as String? ?? '';
+      // Only verified / accepted_unverified are success shapes — a
+      // value_mismatch must never read as "done" (audit C05).
+      if (outcome == 'verified' || outcome == 'accepted_unverified') {
+        return McpToolResult.ok('${data['ok'] ?? outcome}');
+      }
+      return McpToolResult.error(
+        '${data['error'] ?? outcome}'
+        '${data['code'] == null ? '' : ' [${data['code']}]'}',
+      );
     } on DioException catch (e) {
       return McpToolResult.ok('Bridge write failed: ${e.response?.statusCode ?? e.message}');
     }
-  }
-
-  /// One round-trip to the catalog describe endpoint per name (small N —
-  /// sim_read caps at 32). Returns name → {unit?, suggestion?} where
-  /// suggestion is a near-miss hint for unknown names. Failures degrade
-  /// to an empty map — units are an enrichment, never a blocker.
-  Future<Map<String, Map<String, dynamic>>> _catalogLookup(
-    String base,
-    String token,
-    List<String> names,
-  ) async {
-    final out = <String, Map<String, dynamic>>{};
-    for (final name in names) {
-      try {
-        final res = await _bridgeRest.post<Map<String, dynamic>>(
-          '$base/catalog/describe',
-          data: {'name': name},
-          options: Options(
-            headers: {'Authorization': 'Bearer $token'},
-            validateStatus: (status) => status != null && status < 500,
-          ),
-        );
-        final data = res.data ?? const <String, dynamic>{};
-        if (res.statusCode == 404) {
-          final suggestions = (data['suggestions'] as List?) ?? const [];
-          out[name] = {
-            if (suggestions.isNotEmpty) 'suggestion': suggestions.first,
-          };
-        } else {
-          out[name] = {'unit': data['unit']};
-        }
-      } on Exception {
-        // Catalog unreachable — values still serve without units.
-      }
-    }
-    return out;
   }
 
   Future<McpToolResult> _simSearch(Map<String, dynamic> args) async {
@@ -606,12 +599,15 @@ class CoreToolServer {
           'query': query,
           if (args['kind'] != null) 'kind': args['kind'],
           if (args['available_only'] == true) 'available_only': true,
+          if (args['purpose'] is String &&
+              args['purpose'] != 'any') 'purpose': args['purpose'],
           if (args['limit'] is num) 'limit': args['limit'],
         },
         options: Options(headers: {'Authorization': 'Bearer $token'}),
       );
       final results = (res.data?['results'] as List?) ?? const [];
-      if (results.isEmpty) {
+      final feedback = (res.data?['feedback_candidates'] as List?) ?? const [];
+      if (results.isEmpty && feedback.isEmpty) {
         return McpToolResult.ok(
             'No catalog match for "$query". Try different keywords or '
             'the feature may use an aircraft-specific dataref '
@@ -626,8 +622,19 @@ class CoreToolServer {
             '${r['name']}`'
             '${unit != null ? ' [$unit]' : ''}'
             '${r['writable'] == true ? ' (writable)' : ''}'
+            '${r['writable'] == null ? ' (writability unknown)' : ''}'
             '${r['available'] == true ? ' · live' : ''}'
             '${r['description'] != null ? ' — ${r['description']}' : ''}');
+      }
+      if (feedback.isNotEmpty) {
+        b.writeln();
+        b.writeln('## Read-only feedback candidates (NOT write targets)');
+        b.writeln();
+        for (final r in feedback.whereType<Map>()) {
+          b.writeln('- ${r['kind']} `${r['name']}`'
+              '${r['available'] == true ? ' · live' : ''}'
+              '${r['description'] != null ? ' — ${r['description']}' : ''}');
+        }
       }
       if (hasMore) {
         b.writeln();
@@ -752,7 +759,7 @@ class CoreToolServer {
         b.writeln('- Aircraft: $aircraft');
       }
       b.writeln('- Position: ${t['latitude']}, ${t['longitude']}');
-      b.writeln('- Altitude: ${t['altitudeFt']} ft MSL'
+      b.writeln('- Altitude: ${t['altitudeFt'] ?? '—'} ft MSL'
           ' · AGL ${t['altitudeAglFt'] ?? '—'} ft');
       b.writeln('- Speeds: IAS ${t['indicatedAirspeedKt'] ?? '—'} kt'
           ' · TAS ${t['trueAirspeedKt'] ?? '—'} kt'

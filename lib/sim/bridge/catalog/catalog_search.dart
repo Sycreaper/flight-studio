@@ -26,6 +26,9 @@ class CatalogSearch {
     '设定': ['selected', 'dial', 'preset'],
     '气压高度': ['barometric', 'altitude'],
     '无线电高度': ['radio_altimeter'],
+    // QNH / barometer
+    'qnh': ['barometer', 'baro'],
+    '海压': ['barometer', 'qnh'],
     // Speeds
     '速度': ['speed'],
     '空速': ['airspeed'],
@@ -51,6 +54,7 @@ class CatalogSearch {
     '频率': ['frequency', 'freq'],
     '备用频率': ['standby'],
     '应答机': ['transponder'],
+    'squawk': ['transponder'],
     '导航台': ['nav'],
     // Engines / fuel
     '发动机': ['engine'],
@@ -64,14 +68,16 @@ class CatalogSearch {
     '纬度': ['latitude'],
     '经度': ['longitude'],
     '坐标': ['latitude', 'longitude', 'position'],
-    // Gear / flaps / brakes
+    // Gear / flaps / brakes / lights
     '起落架': ['gear'],
     '襟翼': ['flap'],
     '刹车': ['brake'],
+    '灯光': ['lights', 'light'],
     // Time / misc
     '时间': ['time'],
     '重量': ['weight'],
     '配平': ['trim'],
+    '暂停': ['pause'],
     // English expansions (kept for exactness of the LLM's queries too)
     'ap': ['autopilot'],
     'vvi': ['vertical_speed', 'vh'],
@@ -83,15 +89,17 @@ class CatalogSearch {
     'vs': ['vertical_speed', 'vh'],
   };
 
-  /// Tokenizes a name/query into searchable words: split on `/` and `_`,
-  /// camelCase boundaries, and CJK character runs (Chinese has no word
-  /// separators — matching happens through [expand]'s lexicon keys,
-  /// so each CJK substring segment becomes its own token).
+  /// Tokenizes a name/query into searchable words: split on `/`, `_`,
+  /// SPACES (query words) and camelCase boundaries, plus CJK character
+  /// runs (Chinese has no word separators — matching happens through
+  /// [expand]'s lexicon, and [expand] additionally segments CJK
+  /// compounds against lexicon keys, e.g. 预选高度 → 预选 + 高度).
   static List<String> tokenize(String s) {
     // CJK chars act as their own separators so 拆分 works without a
     // Chinese segmenter: 高度dial → [高度, dial].
     final normalized = s
         .replaceAll('/', '_')
+        .replaceAll(' ', '_')
         .replaceAllMapped(
           RegExp(r'([a-z])([A-Z])'),
           (m) => '${m[1]}_${m[2]}',
@@ -109,14 +117,23 @@ class CatalogSearch {
 
   /// Expands a query token through the lexicon (both directions: a
   /// Chinese term yields English tokens; an English abbreviation yields
-  /// its expansion).
+  /// its expansion). A CJK token is ALSO segmented: any lexicon key it
+  /// contains contributes its values (Chinese compounds compose —
+  /// 预选高度 contains both 预选 and 高度).
   static Set<String> expand(String token) {
-    final out = {token.toLowerCase()};
-    out.addAll(_lexicon[token.toLowerCase()] ?? const []);
-    // Reverse lookup: token might BE an expansion target.
+    final lower = token.toLowerCase();
+    final out = {lower};
+    out.addAll(_lexicon[lower] ?? const []);
+    final isCjk = RegExp(r'[一-鿿]').hasMatch(token);
     for (final entry in _lexicon.entries) {
-      if (entry.value.contains(token.toLowerCase())) {
+      if (entry.value.contains(lower)) {
         out.add(entry.key);
+      }
+      if (isCjk &&
+          entry.key.length >= 2 &&
+          token.length > entry.key.length &&
+          token.contains(entry.key)) {
+        out.addAll(entry.value);
       }
     }
     return out;
@@ -150,6 +167,46 @@ class CatalogSearch {
     return [for (final (_, e) in scored.take(limit)) e];
   }
 
+  /// CONTROL-purpose search: the copilot is looking for something to
+  /// ACT on. Write candidates are commands + datarefs that are not
+  /// DOCUMENTED read-only (unknown writability stays in — it carries
+  /// its `writable: null` flag for the caller to judge); known
+  /// read-only matches are returned separately as `feedback` — they are
+  /// legitimate state/feedback paths, never write targets.
+  ({List<CatalogEntry> results, List<CatalogEntry> feedback}) searchControl(
+    List<CatalogEntry> entries, {
+    required String query,
+    bool availableOnly = false,
+    int limit = 8,
+  }) {
+    final qTokens = tokenize(query).expand(expand).toSet();
+    if (qTokens.isEmpty) return (results: const [], feedback: const []);
+    final control = <(int, CatalogEntry)>[];
+    final feedback = <(int, CatalogEntry)>[];
+    for (final entry in entries) {
+      if (availableOnly && !entry.available) continue;
+      final score = _score(entry, query, qTokens);
+      if (score <= 0) continue;
+      if (entry.kind == CatalogKind.command || entry.writable != false) {
+        control.add((score, entry));
+      } else {
+        feedback.add((score, entry));
+      }
+    }
+    int byScore((int, CatalogEntry) a, (int, CatalogEntry) b) {
+      final s = b.$1.compareTo(a.$1);
+      if (s != 0) return s;
+      return a.$2.name.compareTo(b.$2.name);
+    }
+
+    control.sort(byScore);
+    feedback.sort(byScore);
+    return (
+      results: [for (final (_, e) in control.take(limit)) e],
+      feedback: [for (final (_, e) in feedback.take(limit)) e],
+    );
+  }
+
   int _score(CatalogEntry entry, String rawQuery, Set<String> qTokens) {
     var score = 0;
     final lowerName = entry.name.toLowerCase();
@@ -162,10 +219,16 @@ class CatalogSearch {
     if (score < 60 && qTokens.every(trailing.contains) && qTokens.isNotEmpty) {
       score = 60;
     } else {
-      // Token overlap on the full name.
+      // Token overlap on the full name (plural-tolerant: "flaps" hits
+      // flaprat, "lights" hits lights).
       var hits = 0;
       for (final t in qTokens) {
-        if (nameTokens.any((n) => n.startsWith(t) || t.startsWith(n))) {
+        final singular =
+            t.endsWith('s') && t.length > 3 ? t.substring(0, t.length - 1) : t;
+        if (nameTokens.any(
+          (n) =>
+              n.startsWith(t) || t.startsWith(n) || n.startsWith(singular),
+        )) {
           hits++;
         }
       }

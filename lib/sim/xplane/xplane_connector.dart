@@ -133,6 +133,9 @@ class XPlaneConnector extends SimulatorConnector {
         onDone: _onConnectionLost,
       );
       _state = SimConnectionState.connected;
+      // New session: ids, grants and caches keyed to the previous
+      // session epoch are stale by definition.
+      _sessionEpoch++;
       _rediscoveryDelay = const Duration(seconds: 4); // fresh backoff
       _scheduleRediscovery();
       // Aircraft identity: STRING refs are not streamable over the
@@ -151,6 +154,15 @@ class XPlaneConnector extends SimulatorConnector {
   }
 
   String? _aircraftName;
+
+  int _sessionEpoch = 0;
+  int _aircraftEpoch = 0;
+
+  @override
+  int get sessionEpoch => _sessionEpoch;
+
+  @override
+  int get aircraftEpoch => _aircraftEpoch;
 
   /// The current aircraft's display identity: "type · tail number"
   /// (e.g. "A330-300 · D-AIKN") when both datarefs answer, either part
@@ -179,6 +191,7 @@ class XPlaneConnector extends SimulatorConnector {
         tailnum: await readText(_dAircraftTailnum),
       );
       if (identity != null && identity != _aircraftName) {
+        _aircraftEpoch++;
         _aircraftName = identity;
         final replay = _latestSnapshot(identity);
         if (replay != null) _telemetry.add(replay);
@@ -283,7 +296,9 @@ class XPlaneConnector extends SimulatorConnector {
         latitude: lat.toDouble(),
         longitude: lon.toDouble(),
         // elevation is metres MSL → feet (DataRefs.txt: double, meters).
-        altitudeFt: mToFt(opt(_dElevM) ?? 0),
+        // Missing is NOT 0 ft — the snapshot carries null and panels
+        // render "—".
+        altitudeFt: opt(_dElevM) == null ? null : mToFt(opt(_dElevM)!),
         altitudeAglFt: opt(_dAglFt),
         // groundspeed is m/s → knots (DataRefs.txt: float, m/s).
         groundSpeedKt: opt(_dGsMs) == null ? null : msToKt(opt(_dGsMs)!),
@@ -349,12 +364,5 @@ class XPlaneConnector extends SimulatorConnector {
     _aircraftName = null;
     _lastSnapshot = null;
     _state = SimConnectionState.disconnected;
-  }
-
-  @override
-  Future<bool> sendCommand(String command) async {
-    // Command activation is deliberately not implemented yet (needs the
-    // v2+ Command API); the audit-gated MCP write tools stay disabled.
-    return false;
   }
 }

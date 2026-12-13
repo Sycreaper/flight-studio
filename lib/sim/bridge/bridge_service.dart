@@ -68,6 +68,17 @@ class BridgeService extends ChangeNotifier {
           final connector = SimConnectionService.instance.activeConnector;
           return connector is XPlaneConnector ? connector.transport : null;
         },
+        // Link epochs for /state reporting and grant binding: a grant
+        // minted for one aircraft dies when another loads.
+        epochSource: () {
+          final connector = SimConnectionService.instance.activeConnector;
+          return connector == null
+              ? null
+              : (
+                  session: connector.sessionEpoch,
+                  aircraft: connector.aircraftEpoch,
+                );
+        },
       );
       await ipc.start();
       _ipc = ipc;

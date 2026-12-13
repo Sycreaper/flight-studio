@@ -122,6 +122,52 @@ void main() {
     await connector.disconnect();
   });
 
+  test('a position fix without elevation keeps altitude NULL — missing '
+      'is not 0 ft', () async {
+    final known = {
+      'sim/flightmodel/position/latitude': 101,
+      'sim/flightmodel/position/longitude': 102,
+    };
+    final transport = FakeXPlaneTransport(known: known);
+    final connector = XPlaneConnector(initialTransport: transport);
+    final received = <SimTelemetry>[];
+    final sub = connector.telemetry.listen(received.add);
+    await connector.connect(_install());
+
+    transport.emit({101: 31.0, 102: 121.0});
+    await Future<void>.delayed(Duration.zero);
+    expect(received, hasLength(1));
+    expect(received.last.altitudeFt, isNull); // never a fake 0 ft MSL
+
+    await sub.cancel();
+    await connector.disconnect();
+  });
+
+  test('session epoch bumps on connect; aircraft epoch bumps on the '
+      'first identity read', () async {
+    final transport = FakeXPlaneTransport(
+      known: {
+        'sim/flightmodel/position/latitude': 101,
+        'sim/flightmodel/position/longitude': 102,
+        'sim/aircraft/viewer/acfname': 104,
+        'sim/aircraft/view/acf_ICAO': 105,
+      },
+    );
+    transport.storeString(104, 'Airbus A330-300 Lufthansa');
+    transport.storeString(105, 'A330-300');
+    final connector = XPlaneConnector(initialTransport: transport);
+    expect(connector.sessionEpoch, 0);
+    await connector.connect(_install());
+    expect(connector.sessionEpoch, 1);
+    // Identity lands asynchronously — no bump before it exists.
+    expect(connector.aircraftEpoch, 0);
+    await Future<void>.delayed(const Duration(milliseconds: 150));
+    expect(connector.aircraftEpoch, 1);
+    expect(connector.aircraftName, 'A330-300'); // ICAO identity wins
+
+    await connector.disconnect();
+  });
+
   test('a transport drop flips the connector to error', () async {
     final known = {
       'sim/flightmodel/position/latitude': 101,
