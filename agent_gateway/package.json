@@ -15,8 +15,8 @@
     "start:dev": "tsx src/index.ts"
   },
   "dependencies": {
-    "@letta-ai/letta-agent-sdk": "^0.8.26",
-    "@letta-ai/letta-code": "0.34.62",
+    "@letta-ai/letta-agent-sdk": "^0.8.93",
+    "@letta-ai/letta-code": "0.34.98",
     "fastify": "^5.2.0"
   },
   "overrides": {
