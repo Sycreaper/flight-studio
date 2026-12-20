@@ -43,16 +43,14 @@ from the roadmap.
 | Airport inspector (runways, ATC frequencies, METAR/TAF, sunrise/sunset) | ✅ Available | Widget tests |
 | Local Agent Gateway (`agent_gateway/`) + one-click setup | ✅ Available | Gateway test job in CI |
 | BYOK copilot, streaming replies, multi-conversation drawer, titles, Markdown export | ✅ Available (developer-grade) | End-to-end against a local Letta backend |
-| FlightStudio Core MCP tools (airport dossier / charts / weather), L0–L3 approval cards | ✅ First batch (read-only) | Unit + stdio smoke tests |
+| FlightStudio Core MCP tools (airport dossier / charts / weather / sim state / catalog search / dataref read-write / commands), L0–L3 approval cards | ✅ Available | Unit + stdio smoke tests |
 | ChartFox chart browser (browser login + inspector Charts tab) | 🧪 Experimental | Needs a ChartFox account; live API |
-| L2+ tools (app-state reads, writes, simulator commands) | 🚧 Planned | Ladder exists, no tools yet |
 | X-Plane live telemetry (Web API) | ✅ Available | Map marker, Aircraft panel, `get_sim_state` MCP tool |
-| X-Plane command execution | 🚧 Planned | v2+ Command API pending |
+| X-Plane command execution + dataref writes | ✅ Available | Grant-gated `/command` + `/write` over the v2+ API, read-back verified |
 | Local A\* routing, SID/STAR/approach, export formats | 🚧 Planned | Roadmap Phase 3 |
-| Remote monitoring & mobile/web companions | 🚧 Planned | Roadmap Phase 5 |
 | MSFS / Prepar3D connectors | 🚧 Planned | Roadmap Phase 6 |
 | Plugin runtime (QuickJS sandbox), Plugin Center | 🚧 Planned | Roadmap Phase 9; registries only |
-| Official binary releases (Windows installer / Android APK) | 🚧 Planned | CI publishes debug artifacts only |
+| Official binary releases (Windows installer / Android APK) | 🚧 In progress | Release staging workflow builds the full Windows tree; published installers not yet cut |
 
 ---
 
@@ -84,8 +82,11 @@ from the roadmap.
 - **Welcome-screen chat** — talk to your agent right from the home screen;
   replies stream over the gateway's SSE channel, with a stop button while
   generating.
-- **One-click setup** — Settings → AI detects Node.js 22.19+, installs the
-  gateway dependencies and starts the service; model providers (OpenAI-compatible, Anthropic, Ollama/LM Studio) connect
+- **One-click setup** — the Windows build ships its own bundled Node.js
+  runtime; Settings → AI installs the Letta runtime (gateway + locked
+  dependencies, from the official npm registry) with that bundled Node —
+  no separate Node.js install, no terminal, no admin rights. Model
+  providers (OpenAI-compatible, Anthropic, Ollama/LM Studio) connect
   through Letta.
   Bring your own key.
 - **Safety-first roadmap** — explain-first: read-only tools (navdata / charts /
@@ -127,33 +128,21 @@ Depends on the X-Plane telemetry connector (roadmap Phase 4 / Sprint D).
 - Flight path recording with active-leg highlighting.
 - Progress information: distance / ETA / remaining fuel to destination.
 
-### Simulator Connectivity — [Planned]
+### Simulator Connectivity — [Partially available]
 
-> None of the connectors work in the current build — `XPlaneConnector`
-> throws `UnimplementedError` on `connect()`. The X-Plane steps further
-> below describe the *intended* setup.
-
-- **X-Plane 12** — live telemetry over the simulator's built-in local
-  Web API (X-Plane 12.1.1+; REST probe + WebSocket dataref streaming).
-  Requires "allow incoming traffic" in the sim's Network settings.
-  Command execution is planned on the v2+ Command API.
-- **MSFS 2020 / 2024 & Prepar3D** — through a C++ bridge daemon wrapping the
-  SimConnect SDK.
-- **FlyByWire A32NX MCDU** — remote control of the MCDU via SimBridge port
-  forwarding (MSFS).
+- **X-Plane 12** — ✅ works today: live telemetry over the simulator's
+  built-in local Web API (X-Plane 12.1.1+; REST probe + WebSocket dataref
+  streaming), plus grant-gated dataref writes and command activations over
+  the v2+ API (X-Plane 12.1.4+) with read-back verification. Requires
+  "allow incoming traffic" in the sim's Network settings.
+- **MSFS 2020 / 2024 & Prepar3D** — planned, through a C++ bridge daemon
+  wrapping the SimConnect SDK. Not implemented.
 
 ### Remote Monitoring & Control — [Planned]
 
-The gateway is currently **single-instance and single-session** (bound to
-`127.0.0.1`); remote multi-client use is not yet supported. The embedded
-server below lands with roadmap Phase 5, together with session binding,
-per-client tokens and scoped stop/approval semantics.
-
-- An embedded server (in-process) exposes the live flight state over WebSocket and
-  a route CRUD API over REST.
-- Companion **mobile** and **web** clients connect over LAN (or the internet) to
-  watch the moving map, pause the sim, toggle autopilot modes, and operate the
-  MCDU remotely.
+The gateway is **single-instance and single-session** (bound to
+`127.0.0.1`); remote multi-client use is not yet supported. Companion
+mobile/web clients are a roadmap item, not a current capability.
 
 ### Cross-Platform — [Partially verified]
 
@@ -215,9 +204,9 @@ third-party developers can add functionality safely without forking the app:
   granted only after dedicated review; such plugins are marked distinctly in the
   marketplace.
 
-> Planned far out: a built-in **Lua editor** (syntax highlighting, autocompletion,
-> LSP integration, AI coding agent) so users can comfortably write and maintain
-> FlyWithLua scripts for X-Plane.
+> Planned far out: a built-in script editor (syntax highlighting,
+> autocompletion, LSP integration, AI coding agent) for simulator-side
+> scripting.
 
 ---
 
@@ -235,29 +224,31 @@ third-party developers can add functionality safely without forking the app:
 
 | Component | Tested version | Notes |
 | --- | --- | --- |
-| Flutter | 3.44.5 (CI-pinned) | Debug builds only; no release packaging yet |
-| Dart | 3.12.2+ | Follows the Flutter version |
-| Node.js | 22.19+ | Agent Gateway; detected by Settings → AI |
-| Letta Agent SDK | 0.8.x (`^0.8.26`) | May drift — the gateway adapter isolates it |
-| Letta Code | 0.34.0 (pinned) | Local app-server backend |
-| Windows | CI debug build | The only verified desktop target |
+| Flutter | 3.50.3 (CI-pinned) | Debug + release staging in CI |
+| Dart | 3.14+ | Follows the Flutter version |
+| Node.js | 22.24.0 (bundled, SHA256-pinned) | Ships INSIDE the Windows build — no separate install |
+| Letta Agent SDK | 0.8.90 (locked) | The gateway adapter isolates it |
+| Letta Code | 0.34.62+ (`^0.34` float) | Local app-server backend; one-click install via Settings → AI |
+| Windows | CI debug + release staging | The only verified desktop target |
 | Android | CI debug APK | Not published as a release |
 | macOS / Linux / Web | Not in CI | Not verified — do not assume they work |
 
-- Required: Flutter 3.44 stable (or matching Dart 3.12 SDK) to build from
-  source — no prebuilt binaries are published yet.
-- Optional: [Node.js](https://nodejs.org/en/download) 22.19+ for the AI
-  copilot (the app detects it and guides the install).
-- Optional later: an X-Plane 12 install — only needed once the telemetry
-  connector ships (planned, see *What works today*).
+- Required to build from source: Flutter 3.50 stable (or the matching
+  Dart 3.14 SDK). No prebuilt installers are published yet; the
+  `release-staging` workflow assembles the full Windows tree.
+- Users of a packaged build need NOTHING extra for the AI stack: the
+  bundled Node.js runtime ships inside the app and Settings → AI installs
+  the Letta runtime with it.
+- Optional: an X-Plane 12 install for live telemetry and control
+  (12.1.1+ for telemetry; 12.1.4+ for commands).
 
 ### Start the AI service (copilot)
 
 The AI copilot runs on a local **Agent Gateway** (`agent_gateway/`) built on
 the official [Letta Agent SDK](https://docs.letta.com/agent-sdk).
 
-1. Install [Node.js](https://nodejs.org/en/download) 22.19+ (the app detects
-   it and guides the install).
+1. Install [Node.js](https://nodejs.org/en/download) 22.23+ (developer
+   builds only — packaged Windows builds ship their own runtime).
 2. Install gateway dependencies:
 
    ```bash
@@ -294,17 +285,18 @@ flutter run -d windows
 ### Connect to X-Plane 12 — [Works in this build]
 
 > Live telemetry streams over X-Plane's built-in local Web API: map marker,
-> the Aircraft drawer and the `get_sim_state` MCP tool. The connection
-> auto-starts at launch (Settings → Simulator to disable) and the port is
-> configurable (default 8086).
+> the Aircraft drawer and the `get_sim_state` MCP tool. Dataref writes and
+> command activations (12.1.4+) run through the grant-gated Bridge with
+> read-back verification. The connection auto-starts at launch (Settings →
+> Simulator to disable) and the port is configurable (default 8086).
 
-1. Install the [FlyWithLua NG Plus](https://forums.x-plane.org) plugin into
-   `<X-Plane>/Resources/plugins/`.
-2. Copy the bundled bridge script `FlightStudioBridge.lua` into
-   `<X-Plane>/Resources/plugins/FlyWithLua/Scripts/`.
-3. Enable **Data Output** in X-Plane (Settings → Data Output) for the rows you
-   wish to stream.
-4. Launch Flight Studio and point it at your X-Plane installation.
+1. In X-Plane, enable the local Web API (Settings → Network/IP → "allow
+   incoming traffic" for the Web API port, default 8086).
+2. Add your X-Plane 12 installation under Flight Studio's Settings →
+   Simulator (its official DataRefs.txt/Commands.txt feed the capability
+   catalog).
+3. Launch (or load) a flight — telemetry and control come alive when a
+   flight is loaded.
 
 ---
 
@@ -319,8 +311,9 @@ lib/
 ├── core/        Pure logic (geo, navdata models, parsers, A* routing, exporters)
 ├── domain/      Cloud-ready domain model (Pilot/Aircraft/Intent/FlightRecord)
 ├── data/        Drift/SQLite persistence + repositories + navdata importer
-├── sim/         Simulator adapters (X-Plane UDP + FlyWithLua, MSFS bridge, MCDU proxy)
-├── ai/          Letta gateway client (HTTP + SSE), BYOK LLM providers
+├── sim/         Simulator adapters (X-Plane Web API connector + Bridge + capability catalog)
+├── data/ai/     Letta gateway client + process lifecycle (GatewayClient,
+│                GatewayProcess, bundled Node runtime, Letta runtime install)
 ├── mcp/         FlightStudio Core — the app's stdio MCP server (tools the
 │                Letta agent calls: airport dossier, charts, weather), plus
 │                the L0–L3 safety ladder levels and the audited tool-invocation
@@ -338,11 +331,10 @@ lib/
 - **Domain model:** four core objects — `PilotProfile`, `AircraftState`,
   `FlightIntent`, `FlightRecord` — designed up front with stable ids, timestamps and JSON so an optional cloud sync /
   profile / social layer can be added later without rework. Repositories are abstracted (local today, cloud-ready).
-- **X-Plane control [Planned]:** telemetry would be read over the
-  simulator's UDP Data Output;
-  commands would be sent as JSON over UDP to a tiny FlyWithLua bridge script
-  (`command_once` / `dataref` access, including third-party aircraft
-  commands). None of this exists in the current build.
+- **X-Plane control:** telemetry, dataref writes and command activations all
+  run over the simulator's official local Web API (REST + WebSocket) — no
+  third-party plugin required. The Bridge enforces approval-gated,
+  parameter-bound, one-shot grants with read-back verification.
 - **Remote access [Planned]:** the desktop app would host a `shelf` server
   in-process with token-based authentication, relaying telemetry and (for
   MSFS) proxying the FlyByWire SimBridge MCDU WebSocket. Not implemented —
@@ -437,23 +429,22 @@ Simulator write actions stay behind explicit confirmation gates.
   LLM-summarized titles with self-healing against the backend's auto-summary),
   per-conversation chat tabs, welcome/chat SSE streaming, BYOK provider push,
   tool-approval cards, and a gateway unit suite wired into CI.
-- [/] **Sprint B — MCP-first tools (P0)**: **FlightStudio Core** — the app's Dart stdio
+- [x] **Sprint B — MCP-first tools (P0)**: **FlightStudio Core** — the app's Dart stdio
   MCP server (`bin/mcp_flightstudio_core.dart`) mounted per-session by the gateway —
-  ships `get_airport_data` (full inspector dossier), `charts_read`, `weather_read`
-  behind the L0–L3 safety ladder (default grant L1; over-level calls are denied before
-  any prompt), with every invocation audited to `mcp-audit.sqlite` (tool, level, args,
-  result summary, duration). Remaining: echo / render_map / search_navdata /
-  import_simbrief_ofp / generate_preflight_briefing + the in-app audit viewer.
+  ships `get_airport_data` (full inspector dossier), `charts_read`, `weather_read`,
+  `get_sim_state`, `sim_read`, `sim_search`, `sim_describe`, `sim_write` and
+  `send_sim_command` behind the L0–L3 safety ladder (default grant L1; over-level
+  calls are denied before any prompt), with every invocation audited to
+  `mcp-audit.sqlite` (intent-before-act rows, outcome, args, duration).
 - [ ] **Sprint C — Preflight briefing**: SimBrief/OFP import → structured `FlightIntent` behind one `RouteSource`
   (local A\* engine deferred until after this loop), briefing cards in the workspace.
-- [ ] **Sprint D — Read-only telemetry**: X-Plane UDP state → `AircraftState` context for the agent (explain and
-  remind only; no commands).
+- [x] **Sprint D — Read-only telemetry + control**: X-Plane Web API state → `AircraftState` context for the agent;
+  grant-gated dataref writes and command activations with read-back verification.
 - [ ] **Phase 3 (deferred)** — Local A\* route engine over the airway network, SID/STAR/approach resolution,
   trust layer + AIRAC validation, multi-format export (FMS/PLN/FLP/GPX). Registers `compute_route` /
   `export_flight_plan` MCP tools.
-- [ ] **Phase 4 (deferred)** — FlyWithLua command bridge behind `ActionPlan` + user confirmation; flight-record
-  capture and track layer.
-- [ ] **Phase 5** — Remote monitor & control: embedded shelf server, web + mobile companion (view / pause / autopilot),
+- [ ] **Phase 4 (deferred)** — Flight-record capture and track layer.
+- [ ] **Phase 5** — Remote monitor & control: embedded server, web + mobile companion (view / pause / autopilot),
   mDNS discovery.
 - [ ] **Phase 6** — MSFS support: C++ SimConnect bridge daemon, MSFS/P3D adapter, FlyByWire SimBridge MCDU proxy,
   Navigraph OAuth2.
@@ -462,8 +453,8 @@ Simulator write actions stay behind explicit confirmation gates.
 - [ ] **Phase 8** — Debrief engine: structured plan-vs-actual scoring (route deviation, altitude/fuel, approach
   stability). Feeds the AI coach.
 - [ ] **Phase 9** — Plugin system: QuickJS JavaScript plugin runtime with manifest + permissions, Plugin Center
-  UI. Out-of-process JSON-RPC connectors and the built-in Lua editor (LSP, autocomplete, AI coding agent for
-  FlyWithLua) follow later.
+  UI. Out-of-process JSON-RPC connectors and the built-in script editor (LSP, autocomplete, AI coding agent)
+  follow later.
 - [ ] **Future** — Platform expansion: macOS/Linux desktop, HarmonyOS NEXT, NOAA weather (GRIB2), aircraft
   performance collection, progressive-disclosure newbie mode, aircraft import-compatibility matrix, instrument-panel
   vision (PFD/ND/ECAM screenshots as assistive context), Letta Skills packs (descent energy management, manual-
@@ -501,8 +492,6 @@ Third-party data and assets carry their own terms (see
 - **[Little Navmap](https://github.com/albar965/littlenavmap)** by Alexander Barthel
   — the gold standard that inspires this project's feature set and UX. We study its
   public documentation and algorithm descriptions only; no GPL source is reused.
-- **[FlyWithLua](https://github.com/X-Friese/FlyWithLua)** (MIT) — the X-Plane
-  scripting bridge.
 - **[SimBrief](https://www.simbrief.com)** — the de-facto flight-planning service, integrated as a user-brought data
   source.
 - **[flutter_map](https://github.com/fleaflet/flutter_map)** and the Fleaflet

@@ -157,8 +157,12 @@ class LettaCliService {
 
     // Dev layout (no bundled runtime, repo checkout): install means the
     // repo workflow. Explicit dev branch, never reachable from a release
-    // build (kReleaseMode pins allowDevFallback false).
+    // build (kReleaseMode pins allowDevFallback false). npm ci rips
+    // node_modules out from under a LIVE gateway (the running process
+    // crashes mid-require) — stop it first, exactly like the release
+    // branch stops the active generation.
     if (!probe.isReady && _runtime.allowDevFallback) {
+      await GatewayProcess.instance.stop();
       await _devInstall(template, onOutput);
       return;
     }
@@ -238,20 +242,44 @@ class LettaCliService {
   /// Uninstalls the Letta runtime. Release: stops the gateway tree and
   /// removes every app-owned generation under
   /// `<app-support>/ai-runtime/generations/` plus the active pointer —
-  /// the bundled Node runtime, the app-private npm cache, global npm state
-  /// and `~/.letta` are NOT touched (the separate "delete agent data"
-  /// action owns the latter). Dev: refuses with an honest message.
+  /// the bundled Node runtime, the app-private npm cache, global npm
+  /// state and `~/.letta` are NOT touched (the separate "delete agent
+  /// data" action owns the latter). Dev (repo checkout): the runtime
+  /// lives in `agent_gateway/node_modules` — stop the gateway tree (its
+  /// processes hold the native modules open on Windows) and remove that
+  /// tree; "install" rebuilds it with npm ci.
   Future<void> uninstall({void Function(String line)? onOutput}) async {
+    // A live gateway (and its Letta app-server child) holds node_modules'
+    // native binaries open — stop the tree before deleting anything.
+    await GatewayProcess.instance.stop();
     final probe = await _runtime.resolve();
     if (!probe.isReady && _runtime.allowDevFallback) {
-      throw LettaCliException(
-        'Development layout: the Letta runtime lives in '
-        'agent_gateway/node_modules — nothing to uninstall here; use '
-        '"install" to refresh it with npm ci + build.',
-        const [],
-      );
+      final template = await _generations.resolveTemplate();
+      if (template != null) {
+        final nodeModules = Directory(p.join(template.path, 'node_modules'));
+        if (nodeModules.existsSync()) {
+          var removed = false;
+          for (var attempt = 0; attempt < 6 && !removed; attempt++) {
+            try {
+              await nodeModules.delete(recursive: true);
+              removed = true;
+            } on FileSystemException {
+              // A dying child still holds a handle — brief retry.
+              await Future<void>.delayed(const Duration(milliseconds: 500));
+            }
+          }
+          if (!removed) {
+            throw LettaCliException(
+              'node_modules could not be fully removed — a process may '
+              'still hold files open. Close Flight Studio and retry.',
+              const [],
+            );
+          }
+        }
+      }
+      onOutput?.call('[flight-studio] dev runtime removed (node_modules)');
+      return;
     }
-    await GatewayProcess.instance.stop();
     await _generations.removeAll();
     onOutput?.call('[flight-studio] Letta runtime removed');
   }

@@ -45,7 +45,7 @@ CI (`.github/workflows/ci.yml`) runs flutter analyze+test, gateway build+test, a
 | `Navdata in X-Plane 11 and 12.md` | How the navdata files fit together (single dataset, referential integrity, scenery_packs precedence semantics, the 11.50/12 spec split) — the design rationale behind `NavdataImporter`'s import order and the scenery-packs plan. |
 | `Weather Datarefs in X-Plane 12.md` | The CURRENT weather dataref tree (`sim/weather/aircraft/` + `sim/weather/region/`), array-handling rules, and the deprecation of the old `sim/aircraft/` weather refs — consult before touching weather features. |
 | `Weather Radar Data.md` | The UDP RADR protocol for weather radar rendering (roadmap material; not wired into the app). |
-| `FlyWithLua_Manual_en.md` | The FlyWithLua NG reference manual — THE authority for the Bridge's Lua Adapter (`lib/sim/bridge/`): `create_command`/`add_macro` registrations, custom dataref creation, script lifecycle (Scripts folder, quarantine), and what the bundled `simulator_addons/xplane/flightstudio_bridge.lua` may safely do. Read before touching the Lua side. |
+| `FlyWithLua_Manual_en.md` | The FlyWithLua NG reference manual — kept as background reading on X-Plane plugin scripting only. The current Bridge talks to the sim's official Web API directly and ships NO Lua script; do not add one without a separate design decision. |
 | `Flightplan files - v11 .fms file format.md` | The .fms flight-plan export format (Output/FMS Plans) — for the planned route export feature. |
 | `Astronomical data (astro.dat) File Format Specification.md` | Star catalog format (roadmap; sun/moon rendering). |
 | `lights.txt File Format.md` | Scenery light definitions — relevant to future airport-visualization work. |
@@ -63,8 +63,8 @@ External reference material lives OUTSIDE the repo — never copy these projects
 
 | Directory | What it is / what it's read for |
 | --- | --- |
-| `MobiFlight-Connector` | MobiFlight Connector — HubHop preset parsing, X-Plane input/output action types, preconditions, modifiers, profiles. THE reference for the Action Engine's candidate-importer (PR 3) and the `presets.xplane.json` schema. |
-| `xplane-a333-panels` | Web-based MCDU/EFIS/FCU/RMP panels for the stock A330 — drives X-Plane's official Web API directly (`config/profiles/efis-a333.json`, `efis-toliss-airbus.json`). THE closest working example of FlightStudio's control design; BARO/FCU/radio mapping candidates. |
+| `MobiFlight-Connector` | MobiFlight Connector — X-Plane input/output action types, preconditions, modifiers, profiles. Community-preset reference only (no preset data ships in this repo). |
+| `xplane-a333-panels` | Web-based MCDU/EFIS/FCU/RMP panels for the stock A330 — drives X-Plane's official Web API directly (`config/profiles/efis-a333.json`, `efis-toliss-airbus.json`). The closest working example of FlightStudio's Web API control path. |
 | `simconnect-mcp` | MSFS SimConnect MCP server (AGPL) — cross-simulator tool design and per-aircraft catalog ideas; reference only, never code. |
 | `littlexpconnect` | Little Xpconnect — open-source X-Plane plugin receiving sim state for Little Navmap; UDP/data-source reference. |
 | `littlenavconnect` | Little Navconnect — the agent relaying flight-sim data between sim and Little Navmap. |
@@ -75,8 +75,6 @@ External reference material lives OUTSIDE the repo — never copy these projects
 | `marble` | Stripped-down KDE Marble map library used by Little Navmap. |
 
 `D:\Resources\Softwares\X-Plane12` — the live X-Plane 12 install; its `Resources/plugins/DataRefs.txt` + `Commands.txt` feed the Capability Catalog (discovered via settings, never hardcoded).
-
-`assets/sim_catalogs/presets.xplane.json` — the HubHop community preset snapshot, **shipped with the repo** (version-controlled; provenance + license status in `assets/sim_catalogs/SOURCES.md`). Discovery data only, never a verified control target.
 
 ## Architecture
 
@@ -101,10 +99,10 @@ Gateway invariants worth knowing before editing:
 - `letta_runtime.ts` is the **only module the rest of the gateway imports** — implementation lives in the focused modules it wires (turn_runner, approval_bridge, conversations, provider_push, …). Keep the facade contract stable.
 - `GatewayEvent` (in `event_types.ts`) is the stable wire protocol; **Flutter never sees raw Letta events**. Changes to event shapes must update both sides plus `chat_session.dart`'s SSE dispatcher.
 - Tool calls run in `permissionMode: "strict"`: everything flows through `canUseTool` → `ApprovalBridge` → the L0–L3 ladder in `safety_policy_guard.ts`. Approvals **fail closed** (no controller wired ⇒ deny); a permission card nobody answers denies after 300 s.
-- The tool registry has **three synchronized copies**: `TOOL_KINDS` in `agent_gateway/src/safety_policy_guard.ts` (read/write classification), `CoreToolServer.tools` in `lib/mcp/core_tools.dart` (the Dart implementations — currently 7 of the 13 registered), and the display-name/key-param maps in `lib/mcp/tool_display.dart` + ARB keys `mcpTool*`. Adding a tool means updating all of them. The `sim_search`/`sim_describe` tools serve from the Bridge's **Capability Catalog** (`lib/sim/bridge/catalog/`) — parsed DataRefs.txt/Commands.txt merged with the runtime session enumeration; the AI NEVER reads the raw catalog files.
+- The tool registry has **three synchronized copies**: `TOOL_KINDS` in `agent_gateway/src/safety_policy_guard.ts` (read/write classification — must list EXACTLY the real tools, no ghost names; MCP-qualified names match only behind the `mcp__flightstudio-core__` prefix), `CoreToolServer.tools` in `lib/mcp/core_tools.dart` (the 9 Dart implementations: get_airport_data, charts_read, weather_read, get_sim_state, sim_read, sim_write, sim_search, sim_describe, send_sim_command), and the display-name/key-param maps in `lib/mcp/tool_display.dart` + ARB keys `mcpTool*` (the display layer MAY keep extra historical names so old transcript cards still render). Adding a tool means updating all of them. The `sim_search`/`sim_describe` tools serve from the Bridge's **Capability Catalog** (`lib/sim/bridge/catalog/`) — parsed DataRefs.txt/Commands.txt merged with the runtime session enumeration; the AI NEVER reads the raw catalog files.
 - Conversation history comes from the raw `conversation_messages_list` protocol **with an explicit `agent_id`** (the bare-spawned app-server otherwise 404s on the default conversation). `parseHistoryMessages` restores tool-call cards; approval outcomes are deliberately not restored (the local backend's history carries no approval records — verified).
 - Chat state lives in `lib/ui/chat/chat_session.dart`: `ChatSessionManager` owns the SSE subscription and fans events out to per-conversation `ChatSession`s by `conversationId` tag; `loadHistory()` hydrates on first open (skipped under `FLUTTER_TEST`).
 
 ## Status caveat
 
-Pre-alpha: X-Plane **telemetry works** over the sim's local Web API (12.1.1+; map marker, Aircraft panel, `get_sim_state` MCP tool) — version-negotiated (v1 fallback for 12.1.1, no capabilities endpoint), with in-flight-load dataref rediscovery and stale-value protection on sim exit. Simulator **commands work** over the v2+ REST API through the Bridge's grant-gated `/command`; `sim_write` / `send_sim_command` run end-to-end with catalog validation (documented read-only refused, int-type check) and three-state read-back. The Action Engine (semantic `sim_execute_action`) is planned, not built. Keep README/docs honest — the project treats "honest docs" as a feature (see commit 6710873).
+Pre-alpha: X-Plane **telemetry works** over the sim's local Web API (12.1.1+; map marker, Aircraft panel, `get_sim_state` MCP tool) — version-negotiated (v1 fallback for 12.1.1, no capabilities endpoint), with in-flight-load dataref rediscovery and stale-value protection on sim exit. Simulator **commands work** over the v2+ REST API through the Bridge's grant-gated `/command`; `sim_write` / `send_sim_command` run end-to-end with catalog validation (documented read-only refused, int-type check) and read-back verification. Keep README/docs honest — the project treats "honest docs" as a feature (see commit 6710873).

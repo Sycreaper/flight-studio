@@ -947,12 +947,6 @@ abstract class AppLocalizations {
   /// **'Bridge command port'**
   String get settingsXplaneBridgePort;
 
-  /// No description provided for @settingsXplaneInstallBridge.
-  ///
-  /// In en, this message translates to:
-  /// **'Install FlyWithLua bridge…'**
-  String get settingsXplaneInstallBridge;
-
   /// No description provided for @settingsXplaneTestConnection.
   ///
   /// In en, this message translates to:
@@ -2402,7 +2396,7 @@ abstract class AppLocalizations {
   /// No description provided for @chatErrGateway.
   ///
   /// In en, this message translates to:
-  /// **'The AI gateway could not start. Install Node.js ≥ 22.19 (Settings → AI can help) and try again.'**
+  /// **'The AI gateway could not start. In Settings → AI, install the Letta runtime (the bundled Node.js needs no separate install) and try again.'**
   String get chatErrGateway;
 
   /// No description provided for @chatErrProvider.

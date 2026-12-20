@@ -7,13 +7,20 @@ import {log} from "./logger.js";
 
 const port = Number(process.env.GATEWAY_PORT ?? 8787);
 
-/// Shared-secret gate: when FLIGHTSTUDIO_GATEWAY_TOKEN is set (the Flutter
-/// app always sets it when spawning the gateway), EVERY route requires
-/// `Authorization: Bearer <token>` — a local process that guesses the port
-/// cannot drive the copilot, read conversations or answer approvals.
-/// Without the variable (manual `npm run start:dev`) the gateway serves
-/// unauthenticated with a loud warning — developer mode only.
+/// Shared-secret gate (audit P0-08): when FLIGHTSTUDIO_GATEWAY_TOKEN is set
+/// (the Flutter app always sets it when spawning the gateway), EVERY route
+/// requires `Authorization: Bearer <token>` — a local process that guesses
+/// the port cannot drive the copilot, read conversations or answer
+/// approvals.
+///
+/// Without the token the gateway REFUSES TO START, unless the operator
+/// explicitly opts into the unauthenticated developer mode with
+/// FLIGHTSTUDIO_ALLOW_UNAUTH=1 (manual `npm run start:dev`) — the gateway
+/// then serves unauthenticated on loopback with a loud warning. An
+/// unauthenticated gateway must never be the accidental default: a release
+/// spawn that loses its token must fail loudly, not serve openly.
 const authToken = process.env.FLIGHTSTUDIO_GATEWAY_TOKEN?.trim() || null;
+const allowUnauth = process.env.FLIGHTSTUDIO_ALLOW_UNAUTH === "1";
 
 const runtime = new LettaRuntime();
 const session = new SessionController(runtime);
@@ -31,12 +38,20 @@ if (authToken) {
         if (header === `Bearer ${authToken}`) return;
         return reply.code(401).send({error: "unauthorized"});
     });
-} else {
+} else if (allowUnauth) {
     log.warn(
         "gateway",
-        "FLIGHTSTUDIO_GATEWAY_TOKEN not set — serving UNAUTHENTICATED. " +
-            "Fine for local development; the Flutter app always sets it.",
+        "FLIGHTSTUDIO_GATEWAY_TOKEN not set and FLIGHTSTUDIO_ALLOW_UNAUTH=1 " +
+            "— serving UNAUTHENTICATED on loopback. Developer mode only.",
     );
+} else {
+    log.error(
+        "gateway",
+        "Refusing to start: FLIGHTSTUDIO_GATEWAY_TOKEN is not set. The " +
+            "gateway must never serve unauthenticated by default. For " +
+            "local development only, relaunch with FLIGHTSTUDIO_ALLOW_UNAUTH=1.",
+    );
+    process.exit(1);
 }
 
 // Local reverse proxy for OpenAI-compatible providers whose real base URL

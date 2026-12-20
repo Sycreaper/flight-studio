@@ -8,28 +8,59 @@ terms that govern the external data services it can access.
 Flutter app (pubspec.yaml)
 --------------------------
 
-MIT license:
-- flutter_localizations, cupertino_icons, flutter_svg, go_router,
-  latlong2, drift, json_annotation, dio, web_socket_channel, shelf,
-  shelf_router, fl_chart, logging, collection, path, window_manager,
-  shared_preferences, gpt_markdown
-BSD-3-Clause license:
-- flutter, flutter_map (BSD-3-Clause)
-- sqlite3, sqlite3_flutter_libs (MIT/BSD-style; bundled SQLite
-  database code is Public Domain, authored by the SQLite Consortium)
-MIT license:
-- freezed_annotation (MIT), path_provider (MIT), file_picker (MIT),
-  win32 (BSD-3-Clause), ffi (MIT), intl (BSD-3-Clause)
+- flutter, flutter_localizations, flutter_map — BSD-3-Clause
+- cupertino_icons — MIT
+- flutter_svg — MIT
+- go_router — BSD-3-Clause
+- latlong2 — MIT
+- drift — MIT
+- sqlite3, sqlite3_flutter_libs — MIT (bundled SQLite database code is
+  Public Domain, authored by the SQLite Consortium)
+- freezed_annotation, json_annotation — MIT
+- dio — MIT
+- web_socket_channel — BSD-3-Clause
+- fl_chart — MIT (custom permissive)
+- logging — Apache-2.0
+- path_provider — MIT
+- path — BSD-3-Clause
+- window_manager — MIT
+- shared_preferences — BSD-3-Clause
+- file_picker — MIT
+- win32 — BSD-3-Clause
+- ffi — MIT
+- gpt_markdown — MIT
+- intl — BSD-3-Clause
+- material_ui, cupertino_ui — BSD-3-Clause (Flutter first-party split
+  packages)
+- jni — Apache-2.0/BSD-style
+- dev toolchain: flutter_lints, build_runner, freezed, json_serializable,
+  drift_dev, mocktail, checks — BSD/MIT as published on pub.dev
+  (development-only; not shipped in the packaged app)
 
-Agent Gateway (agent_gateway/package.json)
--------------------------------------------
+Bundled Node.js runtime (Windows x64 builds)
+--------------------------------------------
+
+- Node.js — MIT-like license (see the LICENSE file shipped inside
+  runtime/node/ and https://raw.githubusercontent.com/nodejs/node/main/LICENSE)
+- npm (bundled inside the Node.js distribution) — Artistic License 2.0;
+  its bundled dependencies ship under their own licenses inside
+  runtime/node/node_modules/npm/
+
+Agent Gateway (agent_gateway/package.json — production dependencies)
+--------------------------------------------------------------------
 
 - @letta-ai/letta-agent-sdk — Apache-2.0 (Letta, Inc.)
-- @letta-ai/letta-code — Elastic License 2.0 (Letta, Inc.)
-- fastify — MIT
-- typescript — Apache-2.0
-- tsx — MIT
-- @types/node — MIT
+- @letta-ai/letta-code — Apache-2.0 (verified against the LICENSE inside
+  the locked 0.34.62 registry tarball)
+- fastify + its @fastify/* subtree — MIT
+- node-pty — MIT (Apache-2.0 winpty portions)
+- sharp — Apache-2.0
+- @vscode/ripgrep — MIT (optional; bundles the ripgrep binary under its
+  MIT license)
+- Transitive runtime dependencies ship under their own npm-declared
+  licenses (see the lockfile).
+- typescript, tsx, @types/node — dev-only, not shipped in the packaged
+  app.
 
 External data & services (user-brought, never redistributed)
 -------------------------------------------------------------
@@ -37,19 +68,19 @@ External data & services (user-brought, never redistributed)
 - Navigraph navdata: user-licensed via Navigraph subscription. Flight
   Studio parses files the user already owns; the data never ships with
   the app or this repository.
-- SimBrief OFPs: user account data, imported via OAuth2 on demand.
+- SimBrief OFPs: user account data, imported on demand.
   Never redistributed.
 - OpenStreetMap map tiles: (c) OpenStreetMap contributors, ODbL
   (https://www.openstreetmap.org/copyright). Fetched at runtime from
-  public tile servers; not bundled.
+  public tile servers per the OSMF Tile Usage Policy; not bundled.
 - OurAirports data: Public Domain (https://ourairports.com/data/).
 - FAA CIFP / NASR: Public Domain (U.S. Government work).
 - ChartFox aviation charts: user account API token; chart PDFs are
   opened in the user's browser under ChartFox's own terms
   (https://chartfox.org). Never redistributed or mirrored.
 - aviationweather.gov (METAR/TAF): U.S. government public data.
-- Letta (cloud or local): user account/API key; conversation data
-  stays in the user's local Letta store (~/.letta) by default.
+- Letta (local): the app runs a local Letta runtime; agent state stays
+  in the user's local Letta store (~/.letta).
 
 The dependency list above reflects the current development branch;
 some entries may drift as versions update. For the authoritative and
@@ -57,7 +88,8 @@ up-to-date license inventory, generate a report from the lockfiles:
 
   Flutter:  flutter pub deps --style=list  (then check each package on
             pub.dev)
-  Gateway:  npm licenses --prefix agent_gateway
+  Gateway:  npm ls --all --omit=dev --prefix agent_gateway  (then check
+            each package's LICENSE in its registry tarball)
 
 Some transitive dependencies are omitted for brevity; their licenses
 ship inside each package on pub.dev / npm.

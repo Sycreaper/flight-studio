@@ -444,9 +444,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get settingsXplaneBridgePort => 'Bridge command port';
 
   @override
-  String get settingsXplaneInstallBridge => 'Install FlyWithLua bridge…';
-
-  @override
   String get settingsXplaneTestConnection => 'Test connection';
 
   @override
@@ -1198,7 +1195,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get chatErrGateway =>
-      'The AI gateway could not start. Install Node.js ≥ 22.19 (Settings → AI can help) and try again.';
+      'The AI gateway could not start. In Settings → AI, install the Letta runtime (the bundled Node.js needs no separate install) and try again.';
 
   @override
   String get chatErrProvider =>

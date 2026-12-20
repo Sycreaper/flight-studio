@@ -200,7 +200,9 @@ class ChatSession extends ChangeNotifier {
     final running = await GatewayProcess.instance.ensureRunning();
     _diag('ensureRunning: $running');
     if (!running) {
-      fail(kErrGateway);
+      // The specific packaging/port/install reason when we have one;
+      // the localized generic sentinel otherwise.
+      fail(GatewayProcess.instance.lastFailure ?? kErrGateway);
       return;
     }
 

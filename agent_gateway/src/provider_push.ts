@@ -162,7 +162,10 @@ export async function connectProvider(
             baseUrl: input.baseUrl.trim().replace(/\/+$/, ""),
             apiKey: input.apiKey.trim(),
         });
-        diag("routed via proxy:", rowBaseUrl);
+        // Mask the per-target path token: the proxy URL grants use of the
+        // stored API key from any local process, so it must never land in
+        // logs (stdout, gateway-*.log, the Flutter crash capture).
+        diag("routed via local LLM proxy (URL token redacted)");
     }
 
     const response = await socket.request("connect_provider", {

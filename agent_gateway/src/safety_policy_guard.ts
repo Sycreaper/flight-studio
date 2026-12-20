@@ -11,7 +11,7 @@
 ///   drives the host shell.
 /// - **Read tools** (registered read-kind tools): L0 → manual approval
 ///   card; L1+ → auto-allowed with a record card in the transcript.
-/// - **Write tools** (sim_write, set_com_frequency, send_sim_command, …):
+/// - **Write tools** (sim_write, send_sim_command, …):
 ///   L0/L1 → DENIED outright (the card never appears); L2 → manual
 ///   approval card with NO content restriction (the user approves each
 ///   exact write); L3 → RUNS WITHOUT A CARD — full trust, every call
@@ -65,12 +65,19 @@ export function grantedLevelFromEnv(
     return DEFAULT_GRANTED_LEVEL;
 }
 
+/// The MCP server prefix this gateway mounts (the app's own flightstudio
+/// core). Suffix matching below accepts MCP-qualified names ONLY behind
+/// this prefix — a third-party MCP server registering a tool literally
+/// named `sim_write` or ending `__sim_write` must never be classified as
+/// our registered write tool (audit P0-08).
+const OWN_MCP_PREFIX = "mcp__flightstudio-core__";
+
 function kindOf(tool: string): ToolKind | null {
     const name = tool.trim().toLowerCase();
     for (const entry of TOOL_KINDS) {
-        if (name === entry.tool || name.endsWith(`__${entry.tool}`)) {
-            return entry.kind;
-        }
+        if (name === entry.tool) return entry.kind;
+        // Qualified form: only OUR server's tools carry the kind.
+        if (name === `${OWN_MCP_PREFIX}${entry.tool}`) return entry.kind;
     }
     return null;
 }
@@ -178,7 +185,7 @@ export function evaluateToolCall(
                 reason: "L0 — every tool call needs manual confirmation",
             };
         }
-        // Write tools (sim_write, set_com_frequency, send_sim_command, …):
+        // Write tools (sim_write, send_sim_command, …):
         // policy v7 — L0/L1 deny outright (a copilot not granted write
         // access must never see the card); L2 surfaces the manual card
         // with NO content restriction; L3 RUNS without a card — full

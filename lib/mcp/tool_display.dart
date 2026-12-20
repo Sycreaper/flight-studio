@@ -43,6 +43,12 @@ String toolDisplayName(String rawTool, AppLocalizations l10n) {
       return l10n.mcpToolChartsRead;
     case 'weather_read':
       return l10n.mcpToolWeatherRead;
+    // ── Historical display names (pre-release audit §5) ────────────────────
+    // These five were never real MCP tools in the current server, but old
+    // conversation transcripts may still contain their cards — the display
+    // layer keeps rendering them so history stays readable. They are NOT
+    // registered in TOOL_KINDS or the gateway's policy; an unknown tool
+    // asking the manual approval card renders through the default branch.
     case 'search_navdata':
       return l10n.mcpToolSearchNavdata;
     case 'search_manual':

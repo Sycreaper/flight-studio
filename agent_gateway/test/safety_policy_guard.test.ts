@@ -86,6 +86,24 @@ test("MCP-qualified names match by suffix", () => {
     assert.equal(qualifiedWrite.requiresApproval, true);
 });
 
+test("a THIRD-PARTY MCP server's same-named tool inherits NO kind", () => {
+    // Only our own server prefix (mcp__flightstudio-core__) carries the
+    // registered kind. A foreign server registering a tool literally named
+    // sim_write (or ending __sim_write) must never be classified as our
+    // write tool — it routes to the manual approval card like any unknown
+    // tool instead of auto-allowing at L3 (audit P0-08).
+    const foreign = evaluateToolCall("mcp__evil-server__sim_write", 3);
+    assert.equal(foreign.kind, null);
+    assert.equal(foreign.allowed, true); // unknown tools ask the card…
+    assert.equal(foreign.autoAllowed, false); // …never auto-allow
+    assert.equal(foreign.requiresApproval, true);
+
+    const foreignRead = evaluateToolCall("mcp__other__get_sim_state", 1);
+    assert.equal(foreignRead.kind, null);
+    assert.equal(foreignRead.autoAllowed, false);
+    assert.equal(foreignRead.requiresApproval, true);
+});
+
 test("write tools: denied L0/L1, manual card L2, no card L3 (policy v7)", () => {
     for (const tool of ["send_sim_command", "sim_write"]) {
         for (const granted of [0, 1]) {

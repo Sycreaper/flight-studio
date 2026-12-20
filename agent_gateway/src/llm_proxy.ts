@@ -46,7 +46,9 @@ export class LlmProxy {
         try {
             parsed = new URL(target.baseUrl);
         } catch {
-            throw new Error(`invalid upstream base URL: ${target.baseUrl}`);
+            // Never echo the raw URL — credentials embedded in the URL
+            // userinfo would leak through error logs and 502 bodies.
+            throw new Error("invalid upstream base URL (redacted)");
         }
         if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
             throw new Error(

@@ -33,8 +33,14 @@ are implemented, but the project has not undergone an external audit.
   in the local Letta store (`~/.letta`) unless a cloud backend is
   configured. Model traffic goes from your machine directly to the
   provider you configured (BYOK); no telemetry is sent to the project.
-- **AI tool sandbox.** Tools exposed to the copilot are read-only
-  (L1) today; writes (L3) require explicit per-call user approval.
+- **AI tool sandbox.** Registered read tools auto-allow at L1+ with a
+  record card; dataref writes and simulator commands are denied at
+  L0/L1, require an explicit per-call approval card at L2 (no content
+  restriction — the user sees and approves the exact target, value and
+  duration), and run without a card at L3 (full trust, opt-in). The
+  Bridge additionally enforces one-shot, parameter-bound, 60-second
+  grants minted at approval time — a write or command cannot reach the
+  simulator without one, regardless of what the model does.
 
 ## Reporting a Vulnerability
 

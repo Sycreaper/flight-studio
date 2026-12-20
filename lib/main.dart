@@ -7,6 +7,7 @@ import 'package:window_manager/window_manager.dart';
 
 import 'app.dart';
 import 'core/logging/app_log.dart';
+import 'data/ai/gateway_process.dart';
 import 'data/navdata/built_in_providers.dart';
 import 'data/navdata/startup_scan.dart';
 import 'data/settings/settings_controller.dart';
@@ -57,6 +58,13 @@ void main() async {
         // Best-effort — a missing plugin channel must never block boot.
       }
     }
+    // Close-time cleanup: without a prevent-close hook the gateway tree
+    // (node gateway + Letta app-server + MCP child) would survive the
+    // window as orphans and hold port 8787 until the next launch evicts
+    // them (audit P0-07/T07). The listener tree-kills OUR child and then
+    // lets the window die — always, even when the cleanup itself fails.
+    await windowManager.setPreventClose(true);
+    windowManager.addListener(_GatewayCloseCleanup());
   }
 
   // Record the resolved UI locale for below-widget-layer progress messages
@@ -88,4 +96,20 @@ void main() async {
   unawaited(
     SimConnectionService.instance.autoConnect(settings),
   );
+}
+
+/// Kills the gateway subprocess tree on window close, then destroys the
+/// window unconditionally — a cleanup failure must never leave the app
+/// unclosable (audit P0-07: no orphaned children after exit).
+class _GatewayCloseCleanup with WindowListener {
+  @override
+  void onWindowClose() async {
+    try {
+      await GatewayProcess.instance.stop();
+    } on Exception {
+      // Best-effort — the window dies either way.
+    } finally {
+      await windowManager.destroy();
+    }
+  }
 }

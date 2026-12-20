@@ -440,9 +440,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get settingsXplaneBridgePort => '桥接命令端口';
 
   @override
-  String get settingsXplaneInstallBridge => '安装 FlyWithLua 桥接…';
-
-  @override
   String get settingsXplaneTestConnection => '测试连接';
 
   @override
@@ -1183,7 +1180,7 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get chatErrGateway =>
-      'AI 网关启动失败。请安装 Node.js ≥ 22.19（可在 设置 → AI 中安装）后重试。';
+      'AI 网关启动失败。请在 设置 → AI 中安装 Letta 运行时（内置 Node.js 无需单独安装）后重试。';
 
   @override
   String get chatErrProvider =>

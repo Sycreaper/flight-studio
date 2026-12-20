@@ -32,7 +32,14 @@ export interface LauncherHooks {
     onServerExited(): void;
 }
 
-/** Spawns the Letta Code app-server and captures its websocket URL. */
+/** Spawns the Letta Code app-server and captures its websocket URL.
+ *  The server is spawned with an EXPLICIT `--backend local`: letta-code's
+ *  default backend mode comes from the user's ~/.letta settings when the
+ *  flag is absent, so a wiped/reset ~/.letta silently flips the app-server
+ *  to cloud mode — where every agent operation demands LETTA_API_KEY
+ *  (the Letta platform key, unrelated to the BYOK model provider the user
+ *  configured in the app). Passing the flag pins the backend to what this
+ *  gateway was built for, independent of user-directory state. */
 export async function startLocalAppServer(
     hooks: LauncherHooks,
 ): Promise<void> {
@@ -42,7 +49,14 @@ export async function startLocalAppServer(
     await new Promise<void>((resolve, reject) => {
         const child = spawn(
             process.execPath,
-            [cliPath, "server", "--listen", "ws://127.0.0.1:0"],
+            [
+                cliPath,
+                "--backend",
+                "local",
+                "server",
+                "--listen",
+                "ws://127.0.0.1:0",
+            ],
             {stdio: ["ignore", "pipe", "pipe"], env: process.env},
         );
         let output = "";

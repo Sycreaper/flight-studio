@@ -125,8 +125,11 @@ class GatewayGenerations {
   }
 
   /// Smoke-probe a freshly installed generation: the gateway entry must
-  /// exist and letta-code must resolve from the generation's own
-  /// node_modules. Returns the resolved letta-code version.
+  /// exist and letta-code must RESOLVE from the generation's own
+  /// node_modules (require.resolve of the package main — its exports map
+  /// does not expose './package.json', so that path must never be used as
+  /// the probe). Returns the installed letta-code version (read straight
+  /// from its package.json file).
   Future<String> smokeVerify({
     required String genDir,
     required Map<String, String> env,
@@ -141,7 +144,7 @@ class GatewayGenerations {
     }
     final result = await Process.run(
       nodeExe,
-      const ['-p', "require('@letta-ai/letta-code/package.json').version"],
+      const ['-p', "require.resolve('@letta-ai/letta-code')"],
       workingDirectory: genDir,
       environment: env,
       includeParentEnvironment: false,
@@ -154,7 +157,17 @@ class GatewayGenerations {
           'letta-code did not resolve from the generation '
           '(exit ${result.exitCode}): ${err.isEmpty ? 'no output' : err}');
     }
-    final version = (result.stdout as String).trim();
+    final pkgFile =
+        File(p.join(genDir, 'node_modules', '@letta-ai', 'letta-code',
+            'package.json'));
+    String version;
+    try {
+      version = (jsonDecode(pkgFile.readAsStringSync())
+              as Map<String, dynamic>)['version'] as String;
+    } on Object {
+      throw GatewayGenerationException(
+          'letta-code package.json unreadable: ${pkgFile.path}');
+    }
     if (version.isEmpty) {
       throw GatewayGenerationException('letta-code version probe empty');
     }
