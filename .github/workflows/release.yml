@@ -1,0 +1,149 @@
+# Release pipeline for Windows x64 — turns the verified staging tree into a
+# signed, downloadable MSIX for the GitHub Early Access pre-release.
+#
+# Dispatch-only for now: the publish step stays a deliberate, human-run
+# `gh release create` (CI-07 — no automated publishing). The tag trigger,
+# the reusable staging core, the environment-protected signing job and
+# SHA-pinned actions arrive with the Phase-1 rework (CI-03/CI-04).
+#
+# The signing certificate arrives through repository secrets and never
+# persists: MSIX_PFX_B64 (base64 PFX) + MSIX_PFX_PASSWORD are decoded into
+# RUNNER_TEMP, imported into the user cert store, and the PFX file is
+# deleted in the same step. Only the public .cer ever leaves the runner.
+name: release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release-windows-x64:
+    name: Build + sign the Windows x64 release MSIX
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.50.3
+
+      # Exact pin — CI, tests and the bundled runtime must be the same Node
+      # build (runtime/node-runtime-lock.json).
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.24.0
+
+      - name: Resolve Dart dependencies
+        run: flutter pub get
+
+      # Drift/JSON codegen is gitignored — the same generation step the main
+      # CI runs; analyze fails on the bare checkout without it.
+      - name: Generate database code
+        run: dart run build_runner build --delete-conflicting-outputs
+
+      - name: Flutter analyze
+        run: flutter analyze --no-pub
+
+      - name: Flutter tests
+        run: flutter test
+
+      - name: Gateway install
+        working-directory: agent_gateway
+        run: npm ci
+
+      - name: Audit production dependencies (high+)
+        working-directory: agent_gateway
+        run: npm audit --omit=dev --audit-level=high --registry=https://registry.npmjs.org
+
+      - name: Gateway typecheck + build
+        working-directory: agent_gateway
+        run: npm run build
+
+      - name: Gateway tests (Windows — catches win path/env/native issues)
+        working-directory: agent_gateway
+        run: npm test
+
+      - name: Build the stdio MCP executable
+        run: dart build cli -t bin/mcp_flightstudio_core.dart -o build/mcp-build/
+
+      # The compiled server must actually serve: initialize -> tools/list.
+      - name: MCP stdio smoke probe
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path 'build/mcp-build/bundle/bin/mcp_flightstudio_core.exe'
+          $init = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}'
+          $list = '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+          $all = ("$init`n$list`n" | & $exe) -join "`n"
+          if ($all -notmatch 'flightstudio-core') { Write-Error "MCP init response unexpected: $all"; exit 1 }
+          if ($all -notmatch 'sim_write') { Write-Error "tools/list response missing tools: $all"; exit 1 }
+          Write-Host 'MCP stdio probe: initialize + tools/list OK'
+
+      - name: Build the Flutter release runner
+        run: flutter build windows --release
+
+      - name: Assemble the staging tree
+        shell: pwsh
+        run: |
+          & scripts/stage-windows-release.ps1 -StageRoot build/stage-win-x64 `
+            -Commit "$env:GITHUB_SHA" -FlutterVersion "3.50.3" -NodeVersion "22.24.0"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      # Decode + import the signing identity, export its thumbprint for the
+      # packaging step, then shred the PFX from the runner.
+      - name: Import the signing certificate
+        id: import-cert
+        shell: pwsh
+        env:
+          MSIX_PFX_B64: ${{ secrets.MSIX_PFX_B64 }}
+          MSIX_PFX_PASSWORD: ${{ secrets.MSIX_PFX_PASSWORD }}
+        run: |
+          if (-not $env:MSIX_PFX_B64 -or -not $env:MSIX_PFX_PASSWORD) {
+            Write-Error 'MSIX_PFX_B64 / MSIX_PFX_PASSWORD secrets are not configured.'
+            exit 1
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'release-signing.pfx'
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:MSIX_PFX_B64))
+          $password = ConvertTo-SecureString $env:MSIX_PFX_PASSWORD -AsPlainText -Force
+          $cert = Import-PfxCertificate -FilePath $pfxPath `
+            -CertStoreLocation Cert:\CurrentUser\My -Password $password
+          Remove-Item -LiteralPath $pfxPath -Force
+          "thumbprint=$($cert.Thumbprint)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Signing identity imported: $($cert.Subject)"
+
+      # Identity is the Early Access placeholder until the real Partner
+      # Center identity lands (MSIX-08) — a re-sign with the real identity is
+      # expected; early users reinstall once when it changes.
+      - name: Package + sign the MSIX
+        shell: pwsh
+        run: |
+          & scripts/package-msix.ps1 -StageRoot "build/stage-win-x64" `
+            -OutFile "build/release/FlightStudio-0.1.0.0-win-x64.msix" `
+            -IdentityName "FlightStudioEarlyAccess" `
+            -Publisher "CN=FlightStudioEarlyAccess" `
+            -CertThumbprint "${{ steps.import-cert.outputs.thumbprint }}"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Collect the release files
+        shell: pwsh
+        run: |
+          $out = 'build/release-assets'
+          New-Item -ItemType Directory -Path $out -Force | Out-Null
+          Copy-Item 'build/release/FlightStudio-0.1.0.0-win-x64.msix' $out
+          Copy-Item 'build/release/local-packaging-cert.cer' (Join-Path $out 'flight-studio-earlyaccess.cer')
+          Copy-Item 'build/stage-win-x64/SHA256SUMS.txt' $out
+          Copy-Item 'build/stage-win-x64/buildinfo.json' $out
+          Get-ChildItem $out | ForEach-Object { Write-Host "$($_.Name)  $($_.Length) bytes" }
+
+      - name: Upload the release files
+        uses: actions/upload-artifact@v4
+        with:
+          name: flight-studio-win-x64-release
+          path: build/release-assets
+          retention-days: 14
