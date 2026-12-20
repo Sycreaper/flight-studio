@@ -63,71 +63,100 @@ class BridgeIpcServer {
   /// gateway's ladder decision is per-call, so it endorses each exact
   /// operation with a short-lived, one-shot grant the Bridge consumes).
   /// Key: grant id. Value: the endorsed operation.
+  /// Bounded command hold: an approved activation may last at most this
+  /// many seconds — a bounded, conservative ceiling for press-and-hold
+  /// commands (audit P0-08).
+  static const double _maxCommandSeconds = 30;
+
+  /// Request body ceiling — oversized (or streaming-forever) bodies get a
+  /// 413 instead of being buffered unboundedly.
+  static const int _maxBodyBytes = 1 << 20; // 1 MiB
+
   final Map<String, _WriteGrant> _grants = {};
   int _grantSeq = 0;
 
   /// Issues a one-shot grant for an endorsed write/command and returns
-  /// its id. Called by the GATEWAY (same-process; it shares the token
-  /// by construction — both live inside the app process and the
-  /// approval decision is made in the gateway's Dart-side bridge…
-  /// no: the gateway is TypeScript. The gateway reaches this through
-  /// the IPC `/grant` endpoint below with the Bearer token, which is
-  /// the app-process shared secret — a grant can ONLY be minted by
-  /// someone who already holds the token, and the tool caller (MCP
-  /// server) is handed the token too, so the security property rests
-  /// on the GRANT BEING MINTED AT APPROVAL TIME: the copilot cannot
-  /// self-mint BEFORE the user approves because it never sees the
-  /// approval event; the grant exists only after the gateway settled
-  /// the card. TTL + one-shot make replay dead.
-  String issueGrant({
+  /// its id (null when the grant table is full — the caller refuses the
+  /// act). The grant binds the exact parameters the approved tool call
+  /// will re-send: [value] for writes, [durationSeconds] for commands
+  /// (0 default). Both epochs at mint time are stamped, so a link or
+  /// aircraft change between approval and act invalidates it.
+  String? issueGrant({
     required String kind, // 'write' | 'command'
     String? dataref,
     String? command,
+    num? value,
+    num? durationSeconds,
   }) {
+    // Bounded registry: sweep expired entries, then still refuse when
+    // live grants pile up (a mint burst within the TTL window cannot
+    // grow the table unboundedly — the approval flow mints at most one
+    // grant per settled card).
+    final now = DateTime.now();
+    _grants.removeWhere((_, g) => !g.isValidAt(now));
+    if (_grants.length >= 64) return null;
     final id = 'grant_${++_grantSeq}_${_randomToken().substring(0, 16)}';
+    final epochs = epochSource?.call();
     _grants[id] = _WriteGrant(
       kind: kind,
       dataref: dataref,
       command: command,
-      aircraftEpoch: epochSource?.call()?.aircraft,
-      expires: DateTime.now().add(const Duration(seconds: 60)),
+      value: value,
+      durationSeconds: durationSeconds ?? 0,
+      sessionEpoch: epochs?.session,
+      aircraftEpoch: epochs?.aircraft,
+      expires: now.add(const Duration(seconds: 60)),
     );
-    // Bounded registry: drop expired entries opportunistically.
-    if (_grants.length > 64) {
-      final now = DateTime.now();
-      _grants.removeWhere((_, g) => !g.isValidAt(now));
-    }
     return id;
   }
 
+  /// Drops every live grant (link loss, user disconnect, shutdown) —
+  /// approvals belong to the link they were minted on.
+  void clearGrants() => _grants.clear();
+
   /// Consumes the LIVE grant matching the exact requested operation, if
   /// any — the gateway mints it at approval time; the tool call that
-  /// follows has 60 s to match it (kind + dataref/command + the SAME
-  /// aircraft epoch — a grant minted for one aircraft dies when another
-  /// loads). One-shot: the grant dies with this call either way.
+  /// follows has 60 s to match it (kind + dataref/command + the exact
+  /// value/duration + the SAME link and aircraft epochs). One-shot: a
+  /// matching grant dies with this call; NON-matching live grants
+  /// survive (one refused call must not wipe endorsements for other
+  /// operations). Expired entries are swept opportunistically.
   /// False → refuse.
   bool consumeMatchingGrant({
     required String kind,
     String? dataref,
     String? command,
+    num? value,
+    num? durationSeconds,
   }) {
     final now = DateTime.now();
-    final currentAircraftEpoch = epochSource?.call()?.aircraft;
+    final epochs = epochSource?.call();
     final entries = _grants.entries.toList();
+    _WriteGrant? matched;
+    String? matchedKey;
     for (final entry in entries) {
       final g = entry.value;
-      _grants.remove(entry.key); // one-shot, consumed on inspection
-      if (g.isValidAt(now) &&
-          g.kind == kind &&
+      if (!g.isValidAt(now)) {
+        _grants.remove(entry.key); // expired — dead weight, remove
+        continue;
+      }
+      if (g.kind == kind &&
           g.matches(
             dataref: dataref,
             command: command,
-            currentAircraftEpoch: currentAircraftEpoch,
+            value: value,
+            durationSeconds: durationSeconds,
+            currentSessionEpoch: epochs?.session,
+            currentAircraftEpoch: epochs?.aircraft,
           )) {
-        return true;
+        matched = g;
+        matchedKey = entry.key;
+        break;
       }
     }
-    return false;
+    if (matched == null) return false;
+    _grants.remove(matchedKey);
+    return true;
   }
 
   /// The bound port (null while stopped).
@@ -212,6 +241,26 @@ class BridgeIpcServer {
           });
         default:
           _respond(request, 404, {'error': 'not found'});
+      }
+    } on _BodyTooLarge {
+      try {
+        _respond(request, 413, {'error': 'request body too large'});
+      } on Exception {
+        // Response stream gone.
+      }
+    } on _MalformedBody {
+      try {
+        _respond(request, 400, {'error': 'request body is not valid JSON'});
+      } on Exception {
+        // Response stream gone.
+      }
+    } on TypeError {
+      // Wrong-typed JSON fields (`{"datarefs": "x"}`) escape `on Exception`
+      // in Dart — answer a stable 400, never a dropped connection.
+      try {
+        _respond(request, 400, {'error': 'invalid request body'});
+      } on Exception {
+        // Response stream gone.
       }
     } on Exception catch (e) {
       try {
@@ -324,28 +373,71 @@ class BridgeIpcServer {
       return;
     }
     final body = await _jsonBody(request);
-    final kind = body['kind'] as String?;
-    final dataref = body['dataref'] as String?;
-    final command = body['command'] as String?;
-    if (kind == 'write' && dataref == null) {
-      _respond(request, 400, {'error': 'dataref is required for a write '
-          'grant'});
-      return;
-    }
-    if (kind == 'command' && command == null) {
-      _respond(request, 400, {'error': 'command is required for a command '
-          'grant'});
-      return;
-    }
-    if (kind != 'write' && kind != 'command') {
+    final kindRaw = body['kind'];
+    if (kindRaw is! String ||
+        (kindRaw != 'write' && kindRaw != 'command')) {
       _respond(request, 400, {'error': 'kind must be "write" or "command"'});
       return;
     }
+    final kind = kindRaw;
+    final dataref = body['dataref'] is String ? body['dataref'] as String : null;
+    final command = body['command'] is String ? body['command'] as String : null;
+    if (kind == 'write') {
+      if (dataref == null || dataref.isEmpty) {
+        _respond(request, 400, {
+          'error': 'dataref (non-empty string) is required for a write grant'
+        });
+        return;
+      }
+      final value = body['value'];
+      if (value is! num || !value.isFinite) {
+        _respond(request, 400, {
+          'error': 'a finite value is required for a write grant — the '
+              'grant binds the exact approved value'
+        });
+        return;
+      }
+      final id = issueGrant(
+        kind: kind,
+        dataref: dataref,
+        value: value,
+      );
+      if (id == null) {
+        _respond(request, 429, {
+          'error': 'too many pending grants — refuse and retry the approval'
+        });
+        return;
+      }
+      _respond(request, 200, {'grant': id, 'expiresInSeconds': 60});
+      return;
+    }
+    // Command grant.
+    if (command == null || command.isEmpty) {
+      _respond(request, 400, {
+        'error': 'command (non-empty string) is required for a command grant'
+      });
+      return;
+    }
+    final durationRaw = body['duration'];
+    final duration = durationRaw is num ? durationRaw : 0;
+    if (!duration.isFinite || duration < 0 || duration > _maxCommandSeconds) {
+      _respond(request, 400, {
+        'error': 'duration must be a finite number of seconds within '
+            '[0, $_maxCommandSeconds]'
+      });
+      return;
+    }
     final id = issueGrant(
-      kind: kind!, // null-checked by the kind validation above
-      dataref: dataref,
+      kind: kind,
       command: command,
+      durationSeconds: duration,
     );
+    if (id == null) {
+      _respond(request, 429, {
+        'error': 'too many pending grants — refuse and retry the approval'
+      });
+      return;
+    }
     _respond(request, 200, {'grant': id, 'expiresInSeconds': 60});
   }
 
@@ -359,14 +451,21 @@ class BridgeIpcServer {
       return;
     }
     final body = await _jsonBody(request);
-    final dataref = body['dataref'] as String?;
+    final dataref = body['dataref'] is String ? body['dataref'] as String : null;
     final value = body['value'];
-    if (dataref == null || value is! num) {
-      _respond(request, 400, {'error': 'dataref (String) and value (num) '
-          'are required'});
+    if (dataref == null || dataref.isEmpty || value is! num) {
+      _respond(request, 400, {'error': 'dataref (non-empty String) and '
+          'value (num) are required'});
       return;
     }
-    if (!consumeMatchingGrant(kind: 'write', dataref: dataref)) {
+    // NaN/±Infinity (JSON 1e999 decodes to infinity) must never reach the
+    // sim transport — the write would fail after the one-shot grant is
+    // already consumed.
+    if (!value.isFinite) {
+      _respond(request, 400, {'error': 'value must be a finite number'});
+      return;
+    }
+    if (!consumeMatchingGrant(kind: 'write', dataref: dataref, value: value)) {
       AppLog.w('bridge-ipc',
           'write refused (no valid grant): $dataref');
       _respond(request, 403, {'error': 'no valid gateway grant for this '
@@ -401,19 +500,32 @@ class BridgeIpcServer {
       return;
     }
     final body = await _jsonBody(request);
-    final command = body['command'] as String?;
-    if (command == null) {
-      _respond(request, 400, {'error': 'command (String) is required'});
+    final command = body['command'] is String ? body['command'] as String : null;
+    if (command == null || command.isEmpty) {
+      _respond(request, 400, {'error': 'command (non-empty String) is '
+          'required'});
       return;
     }
-    if (!consumeMatchingGrant(kind: 'command', command: command)) {
+    final durationRaw = body['duration'];
+    final duration = durationRaw is num ? durationRaw.toDouble() : 0.0;
+    if (!duration.isFinite || duration < 0 || duration > _maxCommandSeconds) {
+      _respond(request, 400, {
+        'error': 'duration must be a finite number of seconds within '
+            '[0, $_maxCommandSeconds]'
+      });
+      return;
+    }
+    if (!consumeMatchingGrant(
+      kind: 'command',
+      command: command,
+      durationSeconds: duration,
+    )) {
       AppLog.w('bridge-ipc',
           'command refused (no valid grant): $command');
       _respond(request, 403, {'error': 'no valid gateway grant for this '
           'command — the approval flow must run first'});
       return;
     }
-    final duration = body['duration'];
     final transport = controlTransport?.call();
     if (transport == null) {
       _respond(request, 503, {'error': 'simulator not connected'});
@@ -422,7 +534,7 @@ class BridgeIpcServer {
     final result = await ControlService().activateCommand(
       transport,
       command,
-      durationSeconds: duration is num ? duration.toDouble() : 0,
+      durationSeconds: duration,
     );
     _respond(request, result.isSuccess ? 200 : 403, {
       'outcome': result.outcome.wireName,
@@ -435,9 +547,25 @@ class BridgeIpcServer {
   }
 
   Future<Map<String, dynamic>> _jsonBody(HttpRequest request) async {
-    final text = await utf8.decoder.bind(request).join();
-    if (text.isEmpty) return const {};
-    final decoded = jsonDecode(text);
+    // Byte-capped read: a huge or slow-drip body is cut off at 1 MiB with
+    // a 413 instead of unbounded buffering.
+    final chunks = <int>[];
+    var total = 0;
+    await for (final chunk in request) {
+      total += chunk.length;
+      if (total > _maxBodyBytes) {
+        throw _BodyTooLarge();
+      }
+      chunks.addAll(chunk);
+    }
+    if (chunks.isEmpty) return const {};
+    final text = utf8.decode(chunks, allowMalformed: false);
+    final Object decoded;
+    try {
+      decoded = jsonDecode(text);
+    } on FormatException {
+      throw _MalformedBody();
+    }
     return decoded is Map<String, dynamic> ? decoded : const {};
   }
 
@@ -582,16 +710,29 @@ class BridgeIpcServer {
   }
 }
 
+/// Request body exceeded the bridge's 1 MiB cap (audit P0-08).
+class _BodyTooLarge implements Exception {}
+
+/// The request body was not valid JSON (audit P0-08: malformed input gets
+/// a stable 400, never a raw 500 with exception text).
+class _MalformedBody implements Exception {}
+
 /// A gateway-issued, one-shot, 60 s endorsement of ONE exact control
 /// operation. Writes without a live grant are refused at the Bridge
 /// even with a valid Bearer token — the token authorizes the IPC
 /// channel, the grant authorizes the ACT (fix.md P0). The grant is
-/// stamped with the AIRCRAFT epoch at mint time; a different aircraft
-/// loading before the act invalidates it.
+/// stamped with the SESSION and AIRCRAFT epochs at mint time and bound
+/// to the exact requested parameters (value for writes, duration for
+/// commands): a link change, an aircraft change, or a different
+/// parameter value all invalidate it — one approved call can never be
+/// replayed or repurposed for another.
 class _WriteGrant {
   _WriteGrant({
     required this.kind,
     required this.expires,
+    required this.value,
+    required this.durationSeconds,
+    required this.sessionEpoch,
     this.dataref,
     this.command,
     this.aircraftEpoch,
@@ -601,23 +742,37 @@ class _WriteGrant {
   final String? dataref;
   final String? command;
 
-  /// Aircraft epoch at mint time (null when no epoch source is wired —
-  /// tests, early boot). Null always matches null.
+  /// The exact value this write grant endorses (null on command grants).
+  final num? value;
+
+  /// The exact duration this command grant endorses.
+  final num durationSeconds;
+
+  /// Link/session epoch at mint time (null when no epoch source is
+  /// wired — tests, early boot). Null always matches null.
+  final int? sessionEpoch;
+
+  /// Aircraft epoch at mint time (null when no epoch source is wired).
   final int? aircraftEpoch;
 
   final DateTime expires;
 
   bool isValidAt(DateTime now) => now.isBefore(expires);
 
-  /// Whether this grant endorses the exact requested operation on the
-  /// same aircraft it was minted for.
+  /// Whether this grant endorses the exact requested operation — same
+  /// link, same aircraft, same target, same parameters.
   bool matches({
     String? dataref,
     String? command,
+    num? value,
+    num? durationSeconds,
+    int? currentSessionEpoch,
     int? currentAircraftEpoch,
   }) =>
+      sessionEpoch == currentSessionEpoch &&
       aircraftEpoch == currentAircraftEpoch &&
       (kind == 'write'
-          ? (this.dataref == dataref)
-          : (this.command == command));
+          ? (this.dataref == dataref && this.value == value)
+          : (this.command == command &&
+              this.durationSeconds == (durationSeconds ?? 0)));
 }

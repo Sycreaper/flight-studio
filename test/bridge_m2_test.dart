@@ -152,11 +152,15 @@ void main() {
       required String kind,
       String? dataref,
       String? command,
+      num? value,
+      num? duration,
     }) async =>
         await _callRaw(server, '/grant', body: {
           'kind': kind,
           'dataref': ?dataref,
           'command': ?command,
+          'value': ?value,
+          'duration': ?duration,
         });
 
     Future<Map<String, dynamic>> call(
@@ -219,11 +223,13 @@ void main() {
     test('/write with a minted grant lands, and the grant is one-shot',
         () async {
       transport.known['sim/cockpit2/radios/actuators/transponder_code'] = 77;
-      // 1. Gateway mints the grant at approval time.
+      // 1. Gateway mints the grant at approval time — bound to the exact
+      // approved value (the model re-sends the same one).
       final minted = await grant(
         ipc,
         kind: 'write',
         dataref: 'sim/cockpit2/radios/actuators/transponder_code',
+        value: 1227,
       );
       expect(minted['status'], 200);
       // 2. The tool call consumes it.
@@ -245,13 +251,32 @@ void main() {
         () async {
       transport.known['sim/a/ref'] = 1;
       transport.known['sim/other/ref'] = 2;
-      await grant(ipc, kind: 'write', dataref: 'sim/a/ref');
+      await grant(ipc, kind: 'write', dataref: 'sim/a/ref', value: 5);
       final res = await call('/write', body: {
         'dataref': 'sim/other/ref', // different target — refused
         'value': 5,
       });
       expect(res['status'], 403);
       expect(transport.writes, isEmpty);
+    });
+
+    test('a grant does not authorize a DIFFERENT value (parameter binding)',
+        () async {
+      transport.known['sim/qnh/ref'] = 30;
+      await grant(ipc, kind: 'write', dataref: 'sim/qnh/ref', value: 30.06);
+      final res = await call('/write', body: {
+        'dataref': 'sim/qnh/ref', // same target, WRONG value — refused
+        'value': 31.11,
+      });
+      expect(res['status'], 403);
+      expect(transport.writes, isEmpty);
+      // The original grant is still live for the exact approved value —
+      // a refused call must NOT have wiped it.
+      final ok = await call('/write', body: {
+        'dataref': 'sim/qnh/ref',
+        'value': 30.06,
+      });
+      expect(ok['status'], 200);
     });
 
     test('/write of a read-only dataref surfaces the sim refusal', () async {
@@ -265,7 +290,7 @@ void main() {
       );
       await roIpc.start();
       addTearDown(roIpc.stop);
-      await grant(roIpc, kind: 'write', dataref: 'sim/x/readonly');
+      await grant(roIpc, kind: 'write', dataref: 'sim/x/readonly', value: 1);
       final res = await _callRaw(
         roIpc,
         '/write',
@@ -329,7 +354,7 @@ void main() {
 
     test('/write responses carry the structured outcome', () async {
       transport.known['sim/x/ref'] = 1;
-      await grant(ipc, kind: 'write', dataref: 'sim/x/ref');
+      await grant(ipc, kind: 'write', dataref: 'sim/x/ref', value: 5);
       final res = await call('/write', body: {'dataref': 'sim/x/ref', 'value': 5});
       expect(res['status'], 200);
       final json = res['json'] as Map<String, dynamic>;
@@ -342,7 +367,12 @@ void main() {
       );
       await roIpc.start();
       addTearDown(roIpc.stop);
-      await grant(roIpc, kind: 'write', dataref: 'sim/cockpit2/radios/actuators/com1_frequency_hz_833');
+      await grant(
+        roIpc,
+        kind: 'write',
+        dataref: 'sim/cockpit2/radios/actuators/com1_frequency_hz_833',
+        value: 118000,
+      );
       final bad = await _callRaw(
         roIpc,
         '/write',
@@ -369,7 +399,7 @@ void main() {
       await epochIpc.start();
       addTearDown(epochIpc.stop);
       // Mint under aircraft epoch 3, consume — fine.
-      await grant(epochIpc, kind: 'write', dataref: 'sim/x/ref');
+      await grant(epochIpc, kind: 'write', dataref: 'sim/x/ref', value: 5);
       final ok = await _callRaw(
         epochIpc,
         '/write',
@@ -378,7 +408,7 @@ void main() {
       expect(ok['status'], 200);
       // A new flight loads ANOTHER aircraft mid-window — the pending
       // grant must not authorize a write into the new aircraft.
-      await grant(epochIpc, kind: 'write', dataref: 'sim/x/ref');
+      await grant(epochIpc, kind: 'write', dataref: 'sim/x/ref', value: 6);
       aircraftEpoch = 4;
       final dead = await _callRaw(
         epochIpc,
@@ -387,6 +417,31 @@ void main() {
       );
       expect(dead['status'], 403);
       expect(epochTransport.writes, hasLength(1)); // second never landed
+    });
+
+    test('a grant minted on one link dies when the link changes '
+        '(session binding)', () async {
+      var sessionEpoch = 1;
+      final sessionTransport = FakeXPlaneTransport(known: {'sim/x/ref': 1});
+      final sessionIpc = BridgeIpcServer(
+        store: store,
+        controlTransport: () => sessionTransport,
+        epochSource: () => (session: sessionEpoch, aircraft: 1),
+      );
+      await sessionIpc.start();
+      addTearDown(sessionIpc.stop);
+      await grant(sessionIpc, kind: 'write', dataref: 'sim/x/ref', value: 5);
+      // The sim drops and reconnects INSIDE the 60 s TTL — the reconnect
+      // presents a NEW link generation; the pre-loss grant must die even
+      // though the aircraft epoch is unchanged.
+      sessionEpoch = 2;
+      final dead = await _callRaw(
+        sessionIpc,
+        '/write',
+        body: {'dataref': 'sim/x/ref', 'value': 5},
+      );
+      expect(dead['status'], 403);
+      expect(sessionTransport.writes, isEmpty);
     });
 
     test('/state reports the link epochs when a source is wired',
@@ -402,6 +457,140 @@ void main() {
       final json = res['json'] as Map<String, dynamic>;
       expect(json['sessionEpoch'], 7);
       expect(json['aircraftEpoch'], 2);
+    });
+
+    test('a command grant binds its duration — a different one is refused',
+        () async {
+      final cmdTransport = FakeXPlaneTransport(
+        knownCommands: {'sim/operation/hold_brakes': 9},
+      );
+      final cmdIpc = BridgeIpcServer(
+        store: store,
+        controlTransport: () => cmdTransport,
+      );
+      await cmdIpc.start();
+      addTearDown(cmdIpc.stop);
+      await grant(
+        cmdIpc,
+        kind: 'command',
+        command: 'sim/operation/hold_brakes',
+        duration: 3,
+      );
+      final wrongDuration = await _callRaw(
+        cmdIpc,
+        '/command',
+        body: {
+          'command': 'sim/operation/hold_brakes',
+          'duration': 10, // NOT the approved duration — refused
+        },
+      );
+      expect(wrongDuration['status'], 403);
+      expect(cmdTransport.commands, isEmpty);
+      // The right duration still consumes the live grant.
+      final ok = await _callRaw(
+        cmdIpc,
+        '/command',
+        body: {'command': 'sim/operation/hold_brakes', 'duration': 3},
+      );
+      expect(ok['status'], 200);
+      expect(cmdTransport.commands.single.duration, 3);
+    });
+
+    test('grant validation: write without value, command without target, '
+        'non-finite value, unbounded duration', () async {
+      final noValue = await grant(ipc, kind: 'write', dataref: 'sim/x/ref');
+      expect(noValue['status'], 400);
+      final noTarget = await grant(ipc, kind: 'command');
+      expect(noTarget['status'], 400);
+      final empty = await _callRaw(ipc, '/grant', body: {
+        'kind': 'write',
+        'dataref': '',
+        'value': 1,
+      });
+      expect(empty['status'], 400);
+      final tooLong = await _callRaw(ipc, '/grant', body: {
+        'kind': 'command',
+        'command': 'sim/operation/pause',
+        'duration': 999,
+      });
+      expect(tooLong['status'], 400);
+    });
+
+    test('/write rejects non-finite values before consuming any grant',
+        () async {
+      final infTransport = FakeXPlaneTransport(known: {'sim/inf/ref': 1});
+      final infIpc = BridgeIpcServer(
+        store: store,
+        controlTransport: () => infTransport,
+      );
+      await infIpc.start();
+      addTearDown(infIpc.stop);
+      await grant(infIpc, kind: 'write', dataref: 'sim/inf/ref', value: 1);
+      // jsonEncode refuses Infinity client-side, so the raw wire form of
+      // an upstream 1e999 is written by hand — the server must reject it.
+      final client = HttpClient();
+      try {
+        final uri = Uri.parse('http://127.0.0.1:${infIpc.port}/write');
+        final req = await client.postUrl(uri);
+        req.headers.set('Authorization', 'Bearer ${infIpc.token}');
+        req.headers.contentType = ContentType.json;
+        req.write('{"dataref": "sim/inf/ref", "value": 1e999}');
+        final res = await req.close();
+        expect(res.statusCode, 400);
+      } finally {
+        client.close(force: true);
+      }
+      // The live grant was NOT consumed — a valid request still works.
+      final ok = await _callRaw(
+        infIpc,
+        '/write',
+        body: {'dataref': 'sim/inf/ref', 'value': 1},
+      );
+      expect(ok['status'], 200);
+    });
+
+    test('malformed JSON answers 400; oversized bodies answer 413', () async {
+      final client = HttpClient();
+      try {
+        final uri = Uri.parse('http://127.0.0.1:${ipc.port}/write');
+        final req = await client.postUrl(uri);
+        req.headers.set('Authorization', 'Bearer ${ipc.token}');
+        req.headers.contentType = ContentType.json;
+        req.write('{"dataref": "sim/x/ref", '); // truncated JSON
+        final res = await req.close();
+        expect(res.statusCode, 400);
+      } finally {
+        client.close(force: true);
+      }
+      // Oversized body: the server cuts the connection at the 1 MiB cap,
+      // so the client either reads the 413 or sees the early close —
+      // both prove the server refused to buffer unboundedly.
+      Object? cut;
+      Map<String, dynamic>? served;
+      try {
+        served = await _callRaw(ipc, '/write', body: {
+          'dataref': 'sim/x/ref',
+          'value': 1,
+          'filler': 'x' * (1024 * 1024 + 100), // > 1 MiB cap
+        });
+      } on Object catch (e) {
+        cut = e;
+      }
+      if (cut != null) {
+        expect(cut, isA<HttpException>(),
+            reason: 'oversized upload must be refused (413 or early cut)');
+      } else {
+        expect(served?['status'], 413);
+      }
+    });
+
+    test('clearGrants kills every live grant (link loss)', () async {
+      transport.known['sim/x/ref'] = 1;
+      await grant(ipc, kind: 'write', dataref: 'sim/x/ref', value: 5);
+      ipc.clearGrants();
+      final res = await call('/write', body: {'dataref': 'sim/x/ref', 'value': 5});
+      expect(res['status'], 403);
+      expect(transport.writes, isEmpty);
     });
   });
 }

@@ -68,49 +68,64 @@ class CatalogService extends ChangeNotifier {
   /// with the information the API provides (name + id, no unit/desc).
   /// No-op when no transport (sim not connected) — callers treat the
   /// static catalog as the whole world then.
+  ///
+  /// Single-flight: concurrent callers share ONE enumeration. The merged
+  /// list is built OUTSIDE the live one and swapped in only on success —
+  /// a mid-merge failure (datarefs enumerated, commands throw) leaves
+  /// the catalog pure static instead of a half-runtime state the reset
+  /// guard would then skip (audit PERF-01/02).
   Future<void> mergeRuntime(XPlaneTransport? transport) async {
     if (transport == null) return;
     if (_runtimeMerged) return;
+    final inflight = _mergeInFlight;
+    if (inflight != null) return inflight;
+    final merge = _doMergeRuntime(transport);
+    _mergeInFlight = merge;
+    try {
+      await merge;
+    } finally {
+      _mergeInFlight = null;
+    }
+  }
+
+  Future<void>? _mergeInFlight;
+
+  Future<void> _doMergeRuntime(XPlaneTransport transport) async {
     try {
       final runtimeDatarefs = await transport.enumerateDatarefs();
-      final byName = {
-        for (final e in _entries)
-          if (e.kind == CatalogKind.dataref) e.name: e,
-      };
-      for (final (name, id) in runtimeDatarefs) {
-        final existing = byName[name];
-        if (existing != null) {
-          final i = _entries.indexOf(existing);
-          _entries[i] = existing.copyWith(runtimeId: id);
-        } else {
-          _entries.add(CatalogEntry(
-            name: name,
-            kind: CatalogKind.dataref,
-            runtimeId: id,
-            source: CatalogSource.runtime,
-          ));
-        }
-      }
-      // Commands (v2+ only).
       final runtimeCommands = await transport.enumerateCommands();
-      final cmdByName = {
-        for (final e in _entries)
-          if (e.kind == CatalogKind.command) e.name: e,
-      };
-      for (final (name, id) in runtimeCommands) {
-        final existing = cmdByName[name];
-        if (existing != null) {
-          final i = _entries.indexOf(existing);
-          _entries[i] = existing.copyWith(runtimeId: id);
-        } else {
-          _entries.add(CatalogEntry(
-            name: name,
-            kind: CatalogKind.command,
-            runtimeId: id,
-            source: CatalogSource.runtime,
-          ));
+      // Build the merged list outside the live one; swap in atomically.
+      // Name→position index: one O(N) pass, O(1) per runtime update —
+      // the old per-entry indexOf made batch merges O(N×R).
+      final merged = _entries.toList();
+      final pos = <(CatalogKind, String), int>{};
+      for (var i = 0; i < merged.length; i++) {
+        pos[(merged[i].kind, merged[i].name)] = i;
+      }
+      void mergeBatch(
+        List<(String, int)> batch,
+        CatalogKind kind,
+      ) {
+        for (final (name, id) in batch) {
+          final i = pos[(kind, name)];
+          if (i != null) {
+            merged[i] = merged[i].copyWith(runtimeId: id);
+          } else {
+            merged.add(CatalogEntry(
+              name: name,
+              kind: kind,
+              runtimeId: id,
+              source: CatalogSource.runtime,
+            ));
+            pos[(kind, name)] = merged.length - 1;
+          }
         }
       }
+      mergeBatch(runtimeDatarefs, CatalogKind.dataref);
+      mergeBatch(runtimeCommands, CatalogKind.command);
+      _entries
+        ..clear()
+        ..addAll(merged);
       _runtimeMerged = true;
       AppLog.i('bridge-catalog',
           'runtime merged: ${runtimeDatarefs.length} datarefs, '
@@ -118,16 +133,20 @@ class CatalogService extends ChangeNotifier {
       notifyListeners();
     } on Exception catch (e) {
       // Enumeration is an optimization for availability scoring — a
-      // failure must never break search; static results still serve.
+      // failure must never break search; the live list was never touched,
+      // so static results still serve with zero stale runtime entries.
       AppLog.w('bridge-catalog', 'runtime merge failed: $e');
     }
   }
 
   /// Resets the runtime layer (sim exited / user disconnected). Static
   /// entries stay loaded; ids die with the session.
+  ///
+  /// Runtime-only entries are removed FIRST: clearing ids before the
+  /// removal pass would relabel them as install entries and leave them
+  /// lingering as ghosts (audit PERF-02).
   void resetRuntime() {
-    if (!_runtimeMerged) return;
-    _runtimeMerged = false;
+    _entries.removeWhere((e) => e.source == CatalogSource.runtime);
     for (var i = 0; i < _entries.length; i++) {
       if (_entries[i].runtimeId != null) {
         _entries[i] = _entries[i].copyWith(
@@ -136,7 +155,7 @@ class CatalogService extends ChangeNotifier {
         );
       }
     }
-    _entries.removeWhere((e) => e.source == CatalogSource.runtime);
+    _runtimeMerged = false;
     notifyListeners();
   }
 

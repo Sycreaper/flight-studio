@@ -40,11 +40,10 @@ test("L1+ auto-allows every data read (app + simulator data)", () => {
         "get_airport_data",
         "charts_read",
         "weather_read",
-        "search_navdata",
-        "search_manual",
         "get_sim_state",
-        "propose_action_plan",
-        "render_map",
+        "sim_read",
+        "sim_search",
+        "sim_describe",
     ];
     for (const tool of reads) {
         for (const granted of [1, 2, 3] as const) {
@@ -53,6 +52,25 @@ test("L1+ auto-allows every data read (app + simulator data)", () => {
             assert.equal(d.autoAllowed, true, `${tool}@L${granted}`);
             assert.equal(d.requiresApproval, false, `${tool}@L${granted}`);
         }
+    }
+});
+
+test("ghost tools are no longer whitelisted — they ask the manual card", () => {
+    // The five unregistered names removed from TOOL_KINDS (they had no real
+    // MCP implementation behind them) must not silently auto-allow anymore;
+    // unknown tools route to the manual approval card.
+    for (const tool of [
+        "search_navdata",
+        "search_manual",
+        "propose_action_plan",
+        "render_map",
+        "set_com_frequency",
+    ]) {
+        const d = evaluateToolCall(tool, 3);
+        assert.equal(d.kind, null, tool);
+        assert.equal(d.allowed, true, tool);
+        assert.equal(d.requiresApproval, true, tool);
+        assert.equal(d.autoAllowed, false, tool);
     }
 });
 
@@ -69,7 +87,7 @@ test("MCP-qualified names match by suffix", () => {
 });
 
 test("write tools: denied L0/L1, manual card L2, no card L3 (policy v7)", () => {
-    for (const tool of ["send_sim_command", "set_com_frequency", "sim_write"]) {
+    for (const tool of ["send_sim_command", "sim_write"]) {
         for (const granted of [0, 1]) {
             const d = evaluateToolCall(tool, granted);
             assert.equal(d.allowed, false, `${tool}@L${granted}`);

@@ -11,18 +11,14 @@ export interface McpServerSpec {
 }
 
 /** Builds the FlightStudio Core MCP server config for resumeSession.
- *  The app's Dart stdio server (`dart run
- *  bin/mcp_flightstudio_core.dart`) exposes the L0–L3-gated
- *  FlightStudio toolset (airport dossier, charts, weather) with
- *  per-call audit logging. Returns undefined when the project root is
- *  unknown (release layout) — the agent then runs tool-less. */
+ *  Release layout: FLIGHTSTUDIO_MCP_EXE points at the compiled AOT server
+ *  staged next to the app (`mcp/bin/mcp_flightstudio_core.exe` + its
+ *  `mcp/lib/` native libraries) — started directly, no Dart SDK on the
+ *  user's machine. Dev layout: FLIGHTSTUDIO_PROJECT_ROOT + `dart run`.
+ *  Returns undefined when neither is set — the agent then runs tool-less. */
 export function buildMcpServers():
     | Record<string, McpServerSpec>
     | undefined {
-    const cwd = process.env.FLIGHTSTUDIO_PROJECT_ROOT?.trim();
-    if (!cwd) return undefined;
-    const command =
-        process.env.FLIGHTSTUDIO_DART_CMD?.trim() || "dart";
     const env: Record<string, string> = {};
     const db = process.env.FLIGHTSTUDIO_NAVDATA_DB?.trim();
     if (db) env.FLIGHTSTUDIO_NAVDATA_DB = db;
@@ -34,6 +30,26 @@ export function buildMcpServers():
     if (bridgePort) env.FLIGHTSTUDIO_BRIDGE_PORT = bridgePort;
     const bridgeToken = process.env.FLIGHTSTUDIO_BRIDGE_TOKEN?.trim();
     if (bridgeToken) env.FLIGHTSTUDIO_BRIDGE_TOKEN = bridgeToken;
+
+    const mcpExe = process.env.FLIGHTSTUDIO_MCP_EXE?.trim();
+    if (mcpExe) {
+        return {
+            "flightstudio-core": {
+                type: "stdio",
+                command: mcpExe,
+                args: [],
+                env,
+                // The compiled server resolves every path from its own
+                // absolute location or env (never cwd).
+                cwd: ".",
+            },
+        };
+    }
+
+    const cwd = process.env.FLIGHTSTUDIO_PROJECT_ROOT?.trim();
+    if (!cwd) return undefined;
+    const command =
+        process.env.FLIGHTSTUDIO_DART_CMD?.trim() || "dart";
     return {
         "flightstudio-core": {
             type: "stdio",

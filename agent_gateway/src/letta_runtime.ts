@@ -50,30 +50,69 @@ export type {Backend, GatewayStatus} from "./runtime_types.js";
 /// Mints the Bridge-side control grant for one settled write/command
 /// (ApprovalBridgeDeps.grantControl). The Bridge refuses /write and
 /// /command without a live matching grant, so the IPC token alone never
-/// authorizes an act. Fire-and-forget: unreachable Bridge ⇒ the tool
-/// call fails at the Bridge (fail-closed), never a silent bypass.
-function grantControl(kind: "write" | "command", target: string): void {
+/// authorizes an act.
+///
+/// P0-02/P0-03 hardening: the mint is AWAITED with a bounded timeout and
+/// the response checked — the caller denies the tool call when this returns
+/// false, so the Bridge-side consumption can never race a grant that did
+/// not land. The grant binds the exact requested parameters (value for
+/// dataref writes, duration for commands) — the Bridge refuses any
+/// consumption that does not match them.
+export interface GrantParams {
+    value?: number;
+    duration?: number;
+}
+
+function grantControl(
+    kind: "write" | "command",
+    target: string,
+    params: GrantParams,
+): Promise<boolean> {
     const port = process.env.FLIGHTSTUDIO_BRIDGE_PORT?.trim();
     const token = process.env.FLIGHTSTUDIO_BRIDGE_TOKEN?.trim();
     if (!port || !token || target.length === 0) {
         log.warn("approval", "grant skipped (bridge env missing):", target);
-        return;
+        return Promise.resolve(false);
     }
     const field = kind === "write" ? "dataref" : "command";
-    void fetch(`http://127.0.0.1:${port}/grant`, {
+    // Value/duration binding — the exact parameters the tool call will
+    // re-send to the Bridge. A grant minted for one value cannot be
+    // consumed by a request for another.
+    const body: Record<string, unknown> = {kind, [field]: target};
+    if (kind === "write") {
+        if (typeof params.value !== "number" || !Number.isFinite(params.value)) {
+            log.warn("approval", "grant mint refused: write without a finite value:", target);
+            return Promise.resolve(false);
+        }
+        body["value"] = params.value;
+    } else {
+        const duration = params.duration ?? 0;
+        if (typeof duration !== "number" || !Number.isFinite(duration)) {
+            log.warn("approval", "grant mint refused: command without a finite duration:", target);
+            return Promise.resolve(false);
+        }
+        body["duration"] = duration;
+    }
+    const deadline = AbortSignal.timeout(2500);
+    return fetch(`http://127.0.0.1:${port}/grant`, {
         method: "POST",
         headers: {
             "Content-Type": "application/json",
             Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({kind, [field]: target}),
+        body: JSON.stringify(body),
+        signal: deadline,
     }).then((res) => {
         if (!res.ok) {
             log.warn("approval", "grant mint failed:", res.status);
+            return false;
         }
-    }).catch(() => {
-        // Bridge down — the subsequent tool call fails at the Bridge
-        // with "no valid grant", the safe direction.
+        return true;
+    }).catch((err: unknown) => {
+        // Bridge down/unreachable — report the miss; the caller DENIES the
+        // tool call (fail-closed), never a silent bypass.
+        log.warn("approval", "grant mint error:", err instanceof Error ? err.message : err);
+        return false;
     });
 }
 

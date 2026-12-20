@@ -123,6 +123,16 @@ class ControlService {
     String datarefName,
     num value,
   ) async {
+    // Non-finite numbers (JSON 1e999 decodes to infinity) must never
+    // reach the transport — and num.toInt() on NaN/±Infinity would
+    // throw an uncaught Error on the int gate below (audit P0-08).
+    if (!value.isFinite) {
+      return ControlFailure(
+        ControlOutcome.rejected,
+        'write value must be a finite number (got $value)',
+        code: 'VALUE_NOT_FINITE',
+      );
+    }
     final meta = CatalogService.instance.describe(
       datarefName,
       kind: CatalogKind.dataref,

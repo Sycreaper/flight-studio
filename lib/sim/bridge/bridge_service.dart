@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import '../../core/logging/app_log.dart';
 import '../../data/ai/gateway_process.dart';
 import '../sim_connection_service.dart';
+import '../simulator_connector.dart';
 import '../xplane/xplane_connector.dart';
 import 'bridge_ipc_server.dart';
 import 'catalog/catalog_service.dart';
@@ -30,6 +31,16 @@ class BridgeService extends ChangeNotifier {
   final TelemetryStore store = TelemetryStore();
 
   BridgeIpcServer? _ipc;
+
+  /// Monotonic per-boot link generation — bumped every time the ACTIVE
+  /// connector instance changes (reconnects, user disconnects, sim exits).
+  /// Grant binding uses this instead of the connector's own session
+  /// counter, which restarts with every fresh connector instance: without
+  /// a bridge-scoped generation, a reconnect inside the 60 s grant TTL
+  /// could present identical epoch numbers to a pre-loss grant
+  /// (audit P0-04).
+  int _linkGeneration = 0;
+  Object? _lastConnector;
 
   /// The IPC server's bound port (null before [start]).
   int? get ipcPort => _ipc?.port;
@@ -68,20 +79,17 @@ class BridgeService extends ChangeNotifier {
           final connector = SimConnectionService.instance.activeConnector;
           return connector is XPlaneConnector ? connector.transport : null;
         },
-        // Link epochs for /state reporting and grant binding: a grant
-        // minted for one aircraft dies when another loads.
-        epochSource: () {
-          final connector = SimConnectionService.instance.activeConnector;
-          return connector == null
-              ? null
-              : (
-                  session: connector.sessionEpoch,
-                  aircraft: connector.aircraftEpoch,
-                );
-        },
+        // Link epochs for /state reporting and grant binding. The session
+        // half is the BRIDGE-scoped link generation (monotonic per boot —
+        // see [_linkGeneration]); the aircraft half dies on aircraft swap.
+        epochSource: _currentEpochs,
       );
       await ipc.start();
       _ipc = ipc;
+      // Any link transition away from connected (user disconnect, sim
+      // exit, cable pull) kills every live grant immediately — approvals
+      // belong to the link they were minted on (audit P0-04).
+      SimConnectionService.instance.addListener(_onLinkChanged);
       AppLog.i('bridge', 'started — ipc port=${ipc.port}');
       notifyListeners();
     } on Exception catch (e) {
@@ -94,8 +102,36 @@ class BridgeService extends ChangeNotifier {
   /// Stops the IPC server (tests).
   @visibleForTesting
   Future<void> stopForTest() async {
+    SimConnectionService.instance.removeListener(_onLinkChanged);
     await _ipc?.stop();
     _ipc = null;
     store.clear();
+  }
+
+  /// Current link epochs for grant binding: the bridge-scoped monotonic
+  /// link generation (bumped on every connector instance change — old
+  /// grants die on reconnect even when connector counters restart) plus
+  /// the connector's aircraft epoch. Null while no connector is active.
+  ({int session, int aircraft})? _currentEpochs() {
+    final connector = SimConnectionService.instance.activeConnector;
+    if (connector == null) {
+      _lastConnector = null;
+      return null;
+    }
+    if (!identical(_lastConnector, connector)) {
+      _lastConnector = connector;
+      _linkGeneration++;
+      _ipc?.clearGrants();
+    }
+    return (session: _linkGeneration, aircraft: connector.aircraftEpoch);
+  }
+
+  /// Link-transition listener: any move away from connected invalidates
+  /// every live grant (user disconnect, sim exit, transport loss).
+  void _onLinkChanged() {
+    final svc = SimConnectionService.instance;
+    if (svc.state != SimConnectionState.connected) {
+      _ipc?.clearGrants();
+    }
   }
 }

@@ -166,6 +166,10 @@ class SimConnectionService extends ChangeNotifier {
     store
       ..markState(SimConnectionState.disconnected)
       ..clear();
+    // The runtime catalog's ids died with this session — drop them the
+    // same way the link-lost path does, so availability never reports
+    // registrations from a previous sim session after a user disconnect.
+    CatalogService.instance.resetRuntime();
     _state = SimConnectionState.disconnected;
     _error = null;
     _xplaneVersion = null;

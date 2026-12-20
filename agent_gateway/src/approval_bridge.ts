@@ -30,6 +30,7 @@ import {
     appendApprovalAudit,
     type ApprovalOutcome,
 } from "./approval_audit.js";
+import {type GrantParams} from "./letta_runtime.js";
 import {log} from "./logger.js";
 
 /// A permission card that nobody answers blocks the turn this long.
@@ -54,11 +55,15 @@ export interface ApprovalBridgeDeps {
     /// approval audit; null between turns).
     turnText(): string | null;
     /// Mints the Bridge-side control grant for a settled WRITE/COMMAND
-    /// tool call (called right before "allow"): the Bridge refuses any
-    /// /write or /command without a live matching grant, so the IPC
-    /// token alone never authorizes a write. No-op when the Bridge is
-    /// unreachable (the tool call then fails at the Bridge, safe).
-    grantControl(kind: "write" | "command", target: string): void;
+    /// tool call, bound to the exact requested parameters. Awaited before
+    /// "allow": a mint that did not land (Bridge down, refused, error)
+    /// DENIES the tool call — the grant gate must never race execution.
+    /// Returns whether the Bridge accepted the grant.
+    grantControl(
+        kind: "write" | "command",
+        target: string,
+        params: GrantParams,
+    ): Promise<boolean>;
     approvals(): ApprovalPort | null;
     emit(event: Record<string, unknown>): void;
 }
@@ -180,13 +185,23 @@ export class ApprovalBridge {
                 ...(conversationId != null ? {conversationId} : {}),
             });
             log.info("approval", "auto-allowed tool:", toolName);
-            // L3 write auto-allow: mint the Bridge grant so the tool's
-            // IPC write/command passes the Bridge's grant gate.
+            // L3 write auto-allow: mint the Bridge grant bound to the exact
+            // requested parameters, then (and only then) allow. A mint that
+            // did not land DENIES the call — the Bridge gate must never
+            // race the tool execution.
             if (guard.kind === "write") {
-                this.deps.grantControl(
-                    "write",
-                    this.controlTargetOf(toolInput),
-                );
+                const minted = await this.mintGrantFor(toolInput);
+                if (!minted) {
+                    this.audit(
+                        toolName, toolInput, "fail-closed", granted,
+                        "bridge grant mint failed — control refused",
+                    );
+                    return {
+                        behavior: "deny",
+                        message: "control refused: the FlightStudio bridge "
+                            + "did not accept this action (grant mint failed)",
+                    };
+                }
             }
             return {
                 behavior: "allow",
@@ -256,30 +271,59 @@ export class ApprovalBridge {
         });
         if (approved) {
             // Manual card allowed a WRITE/COMMAND: mint the matching
-            // Bridge grant (the tool call's IPC write consumes it).
+            // Bridge grant bound to the exact requested parameters (the
+            // tool call's IPC write consumes it). A mint that did not
+            // land DENIES the call — the user approved an action, not a
+            // bypass of the Bridge gate.
             if (this.toolKindOf(toolName) === "write") {
-                this.deps.grantControl(
-                    "write",
-                    this.controlTargetOf(toolInput),
-                );
+                const minted = await this.mintGrantFor(toolInput);
+                if (!minted) {
+                    this.audit(
+                        toolName, toolInput, "fail-closed", granted,
+                        "bridge grant mint failed — control refused",
+                    );
+                    return {
+                        behavior: "deny",
+                        message: "control refused: the FlightStudio bridge "
+                            + "did not accept this action (grant mint "
+                            + "failed — nothing was sent to the simulator)",
+                    };
+                }
             }
             return {behavior: "allow", message: "approved by user"};
         }
         return {behavior: "deny", message: "denied by user"};
     }
 
-    /// The write/command target of a tool call input: the dataref name
-    /// for write tools, the command name for command tools.
-    private controlTargetOf(toolInput: Record<string, unknown>): string {
-        const dataref = toolInput["dataref"];
-        if (typeof dataref === "string" && dataref.length > 0) {
-            return dataref;
-        }
+    /// Mints the grant for one write/command tool input with the exact
+    /// kind + target + parameters the tool call will re-send to the Bridge:
+    /// a `command` field means a command tool (kind "command", duration
+    /// bound), anything else with a `dataref` means a dataref write (kind
+    /// "write", value bound). Empty/absent targets fail the mint.
+    private async mintGrantFor(
+        toolInput: Record<string, unknown>,
+    ): Promise<boolean> {
         const command = toolInput["command"];
         if (typeof command === "string" && command.length > 0) {
-            return command;
+            const duration = toolInput["duration"];
+            return this.deps.grantControl(
+                "command",
+                command,
+                {duration: typeof duration === "number" ? duration : 0},
+            );
         }
-        return "";
+        const dataref = toolInput["dataref"];
+        if (typeof dataref !== "string" || dataref.length === 0) {
+            // No control target at all — nothing to authorize.
+            log.warn("approval", "grant mint refused: no command/dataref target");
+            return Promise.resolve(false);
+        }
+        const value = toolInput["value"];
+        return this.deps.grantControl(
+            "write",
+            dataref,
+            {value: typeof value === "number" ? value : undefined},
+        );
     }
 
     /// Re-evaluates the tool against the ladder to get its REGISTERED

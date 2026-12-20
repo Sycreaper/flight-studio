@@ -140,11 +140,16 @@ class XPlaneConnector extends SimulatorConnector {
       _scheduleRediscovery();
       // Aircraft identity: STRING refs are not streamable over the
       // numeric WS — REST-read on connect and on every rediscovery
-      // merge (i.e. the first flight load after connect). Mid-session
-      // aircraft switches are NOT detected yet (dataref ids stay
-      // stable across loads per the docs); Phase 2's flight-load
-      // detection owns refreshing identity there.
+      // merge. Dataref ids stay stable across mid-session aircraft
+      // loads, so a light periodic refresh (one REST read per interval)
+      // closes the swap window: a changed identity bumps the aircraft
+      // epoch and kills every live grant minted for the old aircraft.
       unawaited(_refreshAircraftIdentity());
+      _identityTimer?.cancel();
+      _identityTimer = Timer.periodic(
+        _identityRefreshInterval,
+        (_) => unawaited(_refreshAircraftIdentity()),
+      );
     } on Exception {
       await transport.dispose();
       _transport = null;
@@ -154,6 +159,12 @@ class XPlaneConnector extends SimulatorConnector {
   }
 
   String? _aircraftName;
+
+  /// How often the light identity REST-read runs while connected — the
+  /// mid-session aircraft-swap detection window.
+  static const Duration _identityRefreshInterval = Duration(seconds: 30);
+
+  Timer? _identityTimer;
 
   int _sessionEpoch = 0;
   int _aircraftEpoch = 0;
@@ -260,6 +271,8 @@ class XPlaneConnector extends SimulatorConnector {
     if (_state == SimConnectionState.disconnected) return;
     _discoveryTimer?.cancel();
     _discoveryTimer = null;
+    _identityTimer?.cancel();
+    _identityTimer = null;
     _state = SimConnectionState.error;
   }
 
@@ -355,6 +368,8 @@ class XPlaneConnector extends SimulatorConnector {
   Future<void> disconnect() async {
     _discoveryTimer?.cancel();
     _discoveryTimer = null;
+    _identityTimer?.cancel();
+    _identityTimer = null;
     await _sub?.cancel();
     _sub = null;
     await _transport?.dispose();

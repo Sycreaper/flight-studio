@@ -26,11 +26,23 @@ class FakeDeps implements ApprovalBridgeDeps {
         return this.turn;
     }
 
-    readonly grants: Array<{kind: string; target: string}> = [];
+    readonly grants: Array<{
+        kind: string;
+        target: string;
+        params: {value?: number; duration?: number};
+    }> = [];
 
-    grantControl(kind: "write" | "command", target: string): void {
-        this.grants.push({kind, target});
+    grantControl(
+        kind: "write" | "command",
+        target: string,
+        params: {value?: number; duration?: number},
+    ): Promise<boolean> {
+        this.grants.push({kind, target, params});
+        return Promise.resolve(this.grantAccepted);
     }
+
+    /// Set false to simulate the Bridge refusing/unreachable.
+    grantAccepted = true;
 
     approvals(): ApprovalPort | null {
         return this.port;
@@ -119,13 +131,14 @@ test("L0 data reads go through the manual card flow", async () => {
 
 test("write tools: L2 asks for the card, L3 runs without one (policy v7)",
     async () => {
-        // L2 — the manual card, no content restriction.
+        // L2 — the manual card, no content restriction. The grant mint is
+        // awaited AFTER approval and binds the exact command + duration.
         const l2 = new FakeDeps();
         l2.level = 2;
         l2.port = instantPort(false);
         const l2Result = await new ApprovalBridge(l2).handleToolApproval(
             "send_sim_command",
-            {},
+            {command: "sim/operation/pause", duration: 2},
         );
         assert.equal(l2Result.behavior, "deny");
         assert.deepEqual(l2.emitted.map((e) => e.type), [
@@ -133,18 +146,81 @@ test("write tools: L2 asks for the card, L3 runs without one (policy v7)",
             "phase",
             "approval_resolved",
         ]);
+        assert.deepEqual(l2.grants, []);
 
         // L3 — full trust: no card, no request events, just an
-        // approval_auto record.
+        // approval_auto record — and the minted grant is command-kind with
+        // the duration bound.
         const l3 = new FakeDeps();
         l3.level = 3;
         const l3Result = await new ApprovalBridge(l3).handleToolApproval(
             "send_sim_command",
-            {},
+            {command: "sim/operation/pause", duration: 2},
         );
         assert.equal(l3Result.behavior, "allow");
         assert.deepEqual(l3.emitted.map((e) => e.type), ["approval_auto"]);
+        assert.deepEqual(l3.grants, [
+            {kind: "command", target: "sim/operation/pause", params: {duration: 2}},
+        ]);
     });
+
+test("L3 sim_write mints a write-kind grant with the value bound", async () => {
+    const deps = new FakeDeps();
+    deps.level = 3;
+    const bridge = new ApprovalBridge(deps);
+    const result = await bridge.handleToolApproval("sim_write", {
+        dataref: "sim/cockpit/misc/barometer_setting",
+        value: 30.06,
+    });
+    assert.equal(result.behavior, "allow");
+    assert.deepEqual(deps.grants, [
+        {
+            kind: "write",
+            target: "sim/cockpit/misc/barometer_setting",
+            params: {value: 30.06},
+        },
+    ]);
+});
+
+test("a write/command call with no target at all is denied, not minted", async () => {
+    const deps = new FakeDeps();
+    deps.level = 3;
+    const bridge = new ApprovalBridge(deps);
+    const result = await bridge.handleToolApproval("send_sim_command", {});
+    assert.equal(result.behavior, "deny");
+    assert.match(result.message, /refused/i);
+    assert.deepEqual(deps.grants, []);
+});
+
+test("L3: a grant mint that fails denies the call (fail-closed, no race)", async () => {
+    const deps = new FakeDeps();
+    deps.level = 3;
+    deps.grantAccepted = false;
+    const bridge = new ApprovalBridge(deps);
+    const result = await bridge.handleToolApproval("sim_write", {
+        dataref: "sim/cockpit/misc/barometer_setting",
+        value: 30.06,
+    });
+    assert.equal(result.behavior, "deny");
+    assert.match(result.message, /grant mint failed/i);
+});
+
+test("L2: approval that lands but a failing mint still denies the call", async () => {
+    const deps = new FakeDeps();
+    deps.level = 2;
+    deps.port = instantPort(true);
+    deps.grantAccepted = false;
+    const bridge = new ApprovalBridge(deps);
+    const result = await bridge.handleToolApproval("sim_write", {
+        dataref: "sim/cockpit/misc/barometer_setting",
+        value: 30.06,
+    });
+    assert.equal(result.behavior, "deny");
+    assert.match(result.message, /grant mint failed/i);
+    // The user's approval was recorded — but nothing reached the simulator.
+    const types = deps.emitted.map((e) => e.type);
+    assert.ok(types.includes("approval_resolved"));
+});
 
 test("manual confirmation fails closed without an approval controller", async () => {
     const deps = new FakeDeps();

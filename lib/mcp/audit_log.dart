@@ -41,7 +41,12 @@ class McpAuditLog {
         'ON tool_invocations (ts)',
       );
       return McpAuditLog._(db);
-    } on Exception {
+    } on Object {
+      // Unloadable native sqlite3 (missing/corrupt DLL) surfaces as
+      // ArgumentError from dart:ffi — an Error that `on Exception` would
+      // let crash the whole server. Degrade to the no-op instance instead:
+      // isAvailable=false makes invoke() refuse L2+ tools (fail-closed)
+      // while the read-only set keeps working.
       return McpAuditLog._(null);
     }
   }
@@ -86,6 +91,94 @@ class McpAuditLog {
       );
     } on Exception {
       // Best-effort — auditing must never fail a tool call.
+    }
+  }
+
+  /// The `ok` value of a row written BEFORE its tool ran: the attempt was
+  /// recorded and then the process died (or the DB went read-only) before
+  /// the outcome could land. Rows stuck at this sentinel are EVIDENCE of
+  /// an interrupted control attempt — never readable as success, never
+  /// silently rewritten (audit P0-06).
+  static const int pendingOk = -1;
+
+  /// Records the INTENT of a control-tool invocation BEFORE it runs and
+  /// returns the row id — the capture of the attempt must survive a crash
+  /// between act and outcome. Returns null when the row cannot be
+  /// written (locked/read-only/full-disk DB): fail-closed callers must
+  /// then REFUSE the tool — an unrecorded control act must never run.
+  int? begin({
+    required String tool,
+    required int level,
+    required Map<String, dynamic> args,
+  }) {
+    final db = _db;
+    if (db == null) return null;
+    try {
+      db.execute(
+        'INSERT INTO tool_invocations '
+        '(ts, tool, level, args_json, ok, result_summary, duration_ms) '
+        'VALUES (?, ?, ?, ?, ?, NULL, 0)',
+        [
+          DateTime.now().toUtc().toIso8601String(),
+          tool,
+          level,
+          jsonEncode(args),
+          pendingOk,
+        ],
+      );
+      return db.lastInsertRowId;
+    } on Object {
+      // DB locked/read-only/full — the caller fails closed on null.
+      return null;
+    }
+  }
+
+  /// Completes a [begin] row with the actual outcome. A completion that
+  /// cannot be written leaves the row at [pendingOk] — the attempt stays
+  /// visible as evidence; the tool's own result already told the caller
+  /// what happened.
+  void complete(
+    int rowId, {
+    required bool ok,
+    required String? resultSummary,
+    required Duration duration,
+  }) {
+    final db = _db;
+    if (db == null) return;
+    try {
+      db.execute(
+        'UPDATE tool_invocations '
+        'SET ok = ?, result_summary = ?, duration_ms = ? WHERE id = ?',
+        [
+          ok ? 1 : 0,
+          resultSummary == null || resultSummary.isEmpty
+              ? null
+              : (resultSummary.length > 500
+                    ? resultSummary.substring(0, 500)
+                    : resultSummary),
+          duration.inMilliseconds,
+          rowId,
+        ],
+      );
+    } on Object {
+      // Row stays pending — the evidence of the attempt survives.
+    }
+  }
+
+  /// Rows still at [pendingOk] — attempts whose outcome never landed
+  /// (crash between act and record, or a DB that turned read-only).
+  /// Surfaced for diagnostics; never rewritten.
+  int get interruptedRows {
+    final db = _db;
+    if (db == null) return 0;
+    try {
+      final rows = db.select(
+        'SELECT COUNT(*) AS n FROM tool_invocations WHERE ok = ?',
+        [pendingOk],
+      );
+      return rows.first['n'] as int? ?? 0;
+    } on Object {
+      return 0;
     }
   }
 

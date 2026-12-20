@@ -57,5 +57,30 @@ test("buildMcpServers mounts flightstudio-core when the project root is known", 
 
 test("buildMcpServers is undefined without a project root", () => {
     delete process.env.FLIGHTSTUDIO_PROJECT_ROOT;
+    delete process.env.FLIGHTSTUDIO_MCP_EXE;
     assert.equal(runtime.buildMcpServers(), undefined);
+});
+
+test("buildMcpServers starts the compiled exe when FLIGHTSTUDIO_MCP_EXE is set", () => {
+    delete process.env.FLIGHTSTUDIO_PROJECT_ROOT;
+    process.env.FLIGHTSTUDIO_MCP_EXE = "C:/apps/FlightStudio/mcp/bin/mcp_flightstudio_core.exe";
+    process.env.FLIGHTSTUDIO_NAVDATA_DB = "D:/data/navdata.sqlite";
+    process.env.FLIGHTSTUDIO_BRIDGE_PORT = "51234";
+    process.env.FLIGHTSTUDIO_BRIDGE_TOKEN = "tok";
+    try {
+        const servers = runtime.buildMcpServers();
+        assert.ok(servers != null);
+        const core = servers!["flightstudio-core"];
+        assert.equal(core.type, "stdio");
+        assert.equal(core.command, "C:/apps/FlightStudio/mcp/bin/mcp_flightstudio_core.exe");
+        assert.deepEqual(core.args, []);
+        assert.equal(core.env.FLIGHTSTUDIO_NAVDATA_DB, "D:/data/navdata.sqlite");
+        assert.equal(core.env.FLIGHTSTUDIO_BRIDGE_PORT, "51234");
+        assert.equal(core.env.FLIGHTSTUDIO_BRIDGE_TOKEN, "tok");
+    } finally {
+        delete process.env.FLIGHTSTUDIO_MCP_EXE;
+        delete process.env.FLIGHTSTUDIO_NAVDATA_DB;
+        delete process.env.FLIGHTSTUDIO_BRIDGE_PORT;
+        delete process.env.FLIGHTSTUDIO_BRIDGE_TOKEN;
+    }
 });

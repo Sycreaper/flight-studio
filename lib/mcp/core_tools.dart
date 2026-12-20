@@ -319,42 +319,75 @@ class CoreToolServer {
   /// Wraps an execution with the audit trail. Fails closed for tools at
   /// L2 or above when the audit trail itself is unavailable — an
   /// unaudited write (or app-state read) must never silently run.
-  /// Executes one tool with the audit trail; failures come back as
-  /// `McpToolResult.error` (machine-distinguishable) instead of
-  /// throwing through the stdio layer. Fails closed for tools at
-  /// L2 or above when the audit trail itself is unavailable.
+  ///
+  /// For those control tools the attempt is recorded BEFORE execution
+  /// ([McpAuditLog.begin]): a locked/read-only/full-disk DB refuses the
+  /// tool up front, and a crash between act and outcome leaves the row
+  /// as pending evidence (ok = -1), never as a silent success.
+  /// Failures come back as `McpToolResult.error` (machine-distinguishable)
+  /// instead of throwing through the stdio layer.
   Future<McpToolResult> invoke(CoreTool tool, Map<String, dynamic> args) async {
-    if (tool.level >= SafetyLevel.appStateRead &&
-        !_audit.isAvailable) {
+    final isControl = tool.level >= SafetyLevel.appStateRead;
+    if (isControl && !_audit.isAvailable) {
       return McpToolResult.error(
         'Tool "${tool.name}" (L${tool.level}) requires the audit '
         'trail, which is unavailable — refusing to run. '
         'Restart the app or check mcp-audit.sqlite.',
       );
     }
+    // Pre-execution intent row (audit P0-06): the attempt is captured
+    // before the act; a DB that cannot take the row refuses the tool.
+    final intentRow = isControl
+        ? _audit.begin(tool: tool.name, level: tool.level, args: args)
+        : null;
+    if (isControl && intentRow == null) {
+      return McpToolResult.error(
+        'The audit trail could not record this attempt (locked or '
+        'read-only database) — refusing to run '
+        '"${tool.name}" (fail-closed).',
+      );
+    }
     final sw = Stopwatch()..start();
     try {
       final result = await tool.execute(args);
       sw.stop();
-      _audit.record(
-        tool: tool.name,
-        level: tool.level,
-        args: args,
-        ok: !result.isError,
-        resultSummary: result.text,
-        duration: sw.elapsed,
-      );
+      if (intentRow != null) {
+        _audit.complete(
+          intentRow,
+          ok: !result.isError,
+          resultSummary: result.text,
+          duration: sw.elapsed,
+        );
+      } else {
+        _audit.record(
+          tool: tool.name,
+          level: tool.level,
+          args: args,
+          ok: !result.isError,
+          resultSummary: result.text,
+          duration: sw.elapsed,
+        );
+      }
       return result;
     } on Exception catch (e) {
       sw.stop();
-      _audit.record(
-        tool: tool.name,
-        level: tool.level,
-        args: args,
-        ok: false,
-        resultSummary: 'error: $e',
-        duration: sw.elapsed,
-      );
+      if (intentRow != null) {
+        _audit.complete(
+          intentRow,
+          ok: false,
+          resultSummary: 'error: $e',
+          duration: sw.elapsed,
+        );
+      } else {
+        _audit.record(
+          tool: tool.name,
+          level: tool.level,
+          args: args,
+          ok: false,
+          resultSummary: 'error: $e',
+          duration: sw.elapsed,
+        );
+      }
       return McpToolResult.error('error: $e');
     }
   }
@@ -364,7 +397,7 @@ class CoreToolServer {
   Future<McpToolResult> _getAirportData(Map<String, dynamic> args) async {
     final icao = (args['icao'] as String? ?? '').trim().toUpperCase();
     if (!RegExp(r'^[A-Z0-9]{2,6}$').hasMatch(icao)) {
-      return McpToolResult.ok('Invalid ICAO: "$icao"');
+      return McpToolResult.error('Invalid ICAO: "$icao"');
     }
     final db = _open();
     if (db == null) {
@@ -511,7 +544,10 @@ class CoreToolServer {
             .take(32)
             .toList() ??
         const <String>[];
-    if (names.isEmpty) return McpToolResult.ok('datarefs: list at least one name.');
+    if (names.isEmpty) {
+      return McpToolResult.error(
+          'datarefs: list at least one name.');
+    }
     try {
       final res = await _bridgeRest.post<Map<String, dynamic>>(
         '$base/read',
@@ -550,7 +586,10 @@ class CoreToolServer {
       }
       return McpToolResult.ok(b.toString().trim());
     } on DioException catch (e) {
-      return McpToolResult.ok('Bridge read failed: ${e.response?.statusCode ?? e.message}');
+      // A transport failure is a FAILED read — never a success-shaped
+      // text the model could read as "value retrieved" (audit P0-05).
+      return McpToolResult.error(
+          'Bridge read failed: ${e.response?.statusCode ?? e.message}');
     }
   }
 
@@ -559,8 +598,9 @@ class CoreToolServer {
     if (base == null) return McpToolResult.error(missing);
     final dataref = args['dataref'] as String?;
     final value = args['value'];
-    if (dataref == null || value is! num) {
-      return McpToolResult.ok('dataref (String) and value (number) are required.');
+    if (dataref == null || dataref.isEmpty || value is! num) {
+      return McpToolResult.error(
+          'dataref (non-empty String) and value (number) are required.');
     }
     try {
       final res = await _bridgeRest.post<Map<String, dynamic>>(
@@ -574,16 +614,24 @@ class CoreToolServer {
       final data = res.data ?? const <String, dynamic>{};
       final outcome = data['outcome'] as String? ?? '';
       // Only verified / accepted_unverified are success shapes — a
-      // value_mismatch must never read as "done" (audit C05).
+      // value_mismatch must never read as "done" (audit C05). The machine
+      // outcome rides in the text so the model cannot mistake an
+      // unconfirmed write for a verified one.
       if (outcome == 'verified' || outcome == 'accepted_unverified') {
-        return McpToolResult.ok('${data['ok'] ?? outcome}');
+        return McpToolResult.ok(
+            '${data['ok'] ?? outcome} [outcome: $outcome]');
       }
       return McpToolResult.error(
         '${data['error'] ?? outcome}'
         '${data['code'] == null ? '' : ' [${data['code']}]'}',
       );
     } on DioException catch (e) {
-      return McpToolResult.ok('Bridge write failed: ${e.response?.statusCode ?? e.message}');
+      // The request may or may not have reached the simulator (timeout,
+      // 503 not-connected, a bridge crash) — the effect is UNKNOWN, and
+      // an unknown effect must never read as success (audit P0-05).
+      return McpToolResult.error(
+          'Bridge write failed: ${e.response?.statusCode ?? e.message} — '
+          'the outcome is unknown; do NOT assume the value landed');
     }
   }
 
@@ -591,7 +639,9 @@ class CoreToolServer {
     final (base, missing, token) = _bridgeEndpoint();
     if (base == null) return McpToolResult.error(missing);
     final query = (args['query'] ?? '').toString().trim();
-    if (query.isEmpty) return McpToolResult.ok('query: give keywords to search for.');
+    if (query.isEmpty) {
+      return McpToolResult.error('query: give keywords to search for.');
+    }
     try {
       final res = await _bridgeRest.post<Map<String, dynamic>>(
         '$base/catalog/search',
@@ -642,7 +692,8 @@ class CoreToolServer {
       }
       return McpToolResult.ok(b.toString().trim());
     } on DioException catch (e) {
-      return McpToolResult.ok('Catalog search failed: ${e.response?.statusCode ?? e.message}');
+      return McpToolResult.error(
+          'Catalog search failed: ${e.response?.statusCode ?? e.message}');
     }
   }
 
@@ -650,7 +701,7 @@ class CoreToolServer {
     final (base, missing, token) = _bridgeEndpoint();
     if (base == null) return McpToolResult.error(missing);
     final name = (args['name'] ?? '').toString().trim();
-    if (name.isEmpty) return McpToolResult.ok('name is required.');
+    if (name.isEmpty) return McpToolResult.error('name is required.');
     try {
       final res = await _bridgeRest.post<Map<String, dynamic>>(
         '$base/catalog/describe',
@@ -666,7 +717,7 @@ class CoreToolServer {
       final data = res.data ?? const <String, dynamic>{};
       if (res.statusCode == 404) {
         final suggestions = (data['suggestions'] as List?) ?? const [];
-        return McpToolResult.ok('Unknown name "$name".'
+        return McpToolResult.error('Unknown name "$name".'
             '${suggestions.isEmpty ? '' : ' Did you mean: '
                 '${suggestions.join(', ')}?'}');
       }
@@ -690,7 +741,8 @@ class CoreToolServer {
       }
       return McpToolResult.ok(b.toString().trim());
     } on DioException catch (e) {
-      return McpToolResult.ok('Catalog describe failed: ${e.response?.statusCode ?? e.message}');
+      return McpToolResult.error(
+          'Catalog describe failed: ${e.response?.statusCode ?? e.message}');
     }
   }
 
@@ -716,10 +768,26 @@ class CoreToolServer {
         ),
       );
       final data = res.data ?? const <String, dynamic>{};
-      return McpToolResult.ok(
-        '${data['ok'] ?? data['error'] ?? 'unknown outcome'}');
+      final outcome = data['outcome'] as String? ?? '';
+      // Mirror the sim_write contract: only a confirmed activation is a
+      // success; a refused/unsupported/mismatched command surfaces as a
+      // machine-distinguishable error with the outcome + code, never as
+      // an ok-shaped text the model could read as "activated" (P0-05 —
+      // this used to collapse bridge rejections into ok).
+      if (outcome == 'verified' || outcome == 'accepted_unverified') {
+        return McpToolResult.ok(
+            '${data['ok'] ?? outcome} [outcome: $outcome]');
+      }
+      final message = '${data['error'] ?? data['ok'] ?? outcome}'.trim();
+      return McpToolResult.error(
+        '${message.isEmpty ? 'command not activated' : message}'
+        '${data['code'] == null ? '' : ' [${data['code']}]'}',
+      );
     } on DioException catch (e) {
-      return McpToolResult.ok('Command failed: ${e.response?.statusCode ?? e.message}');
+      // Unknown effect — a timed-out activation may still be running.
+      return McpToolResult.error(
+          'Command failed: ${e.response?.statusCode ?? e.message} — '
+          'the outcome is unknown; do NOT assume it ran');
     }
   }
 
@@ -738,7 +806,10 @@ class CoreToolServer {
         options: Options(headers: {'Authorization': 'Bearer $token'}),
       );
       final data = res.data;
-      if (data == null) return McpToolResult.ok('Simulator state unavailable.');
+      if (data == null) {
+        return McpToolResult.error('Simulator state unavailable: the '
+            'Bridge answered without a body.');
+      }
       final linkState = '${data['state'] ?? ''}';
       if (linkState != 'connected') {
         return McpToolResult.ok(
@@ -790,7 +861,7 @@ class CoreToolServer {
   Future<McpToolResult> _chartsRead(Map<String, dynamic> args) async {
     final icao = (args['icao'] as String? ?? '').trim().toUpperCase();
     if (!RegExp(r'^[A-Z0-9]{2,6}$').hasMatch(icao)) {
-      return McpToolResult.ok('Invalid ICAO: "$icao"');
+      return McpToolResult.error('Invalid ICAO: "$icao"');
     }
     try {
       final dio = Dio()
@@ -818,7 +889,7 @@ class CoreToolServer {
           ? 'No charts found for $icao'
           : 'Charts for $icao:\n${lines.join('\n')}');
     } on Exception catch (e) {
-      return McpToolResult.ok('ChartFox request failed: $e');
+      return McpToolResult.error('ChartFox request failed: $e');
     }
   }
 
@@ -827,7 +898,7 @@ class CoreToolServer {
   Future<McpToolResult> _weatherRead(Map<String, dynamic> args) async {
     final icao = (args['icao'] as String? ?? '').trim().toUpperCase();
     if (!RegExp(r'^[A-Z0-9]{4}$').hasMatch(icao)) {
-      return McpToolResult.ok('Invalid ICAO: "$icao"');
+      return McpToolResult.error('Invalid ICAO: "$icao"');
     }
     try {
       final dio = Dio()
@@ -849,7 +920,7 @@ class CoreToolServer {
       return McpToolResult.ok(
           'METAR $icao:\n${metar ?? '(none)'}\n\nTAF $icao:\n$taf');
     } on Exception catch (e) {
-      return McpToolResult.ok('Weather request failed: $e');
+      return McpToolResult.error('Weather request failed: $e');
     }
   }
 

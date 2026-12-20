@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show kReleaseMode;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -11,14 +12,22 @@ import '../../core/logging/app_log.dart';
 import '../../data/settings/settings_keys.dart';
 import '../../data/settings/simulator_install.dart';
 import '../../sim/bridge/bridge_service.dart';
+import 'bundled_node_runtime.dart';
 import 'gateway_client.dart';
+import 'gateway_generation.dart';
 
 /// Owns the Agent Gateway subprocess lifecycle.
 ///
 /// Dev layout: the gateway lives at `<repo>/agent_gateway/` (TypeScript,
-/// built to `dist/`). The Flutter app starts it on demand before the first
-/// chat turn and leaves it running for the session. Release builds bundle
-/// the same folder next to the executable.
+/// built to `dist/`), Node comes from the developer's PATH, and the MCP
+/// server runs via `dart run` — the classic repo workflow, unchanged.
+///
+/// Release layout: the installation ships a bundled Node.js runtime
+/// (`runtime/node/`), an immutable gateway template (`agent_gateway/`) and
+/// the compiled MCP executable (`mcp/bin/`). The gateway runs from the
+/// ACTIVE generation under the user-writable ai-runtime tree (installed via
+/// Settings → AI with the bundled npm), on the bundled Node, with an
+/// isolated child environment — never a system Node, never the repo walk-up.
 class GatewayProcess {
   GatewayProcess._();
 
@@ -194,6 +203,53 @@ class GatewayProcess {
     // but still holds 8787, and would crash our spawn with EADDRINUSE).
     await _evictStaleGateway();
 
+    return kReleaseMode
+        ? await _spawnFromGeneration()
+        : await _spawnDev();
+  }
+
+  /// Release: bundled Node + the active generation + the isolated child
+  /// environment. Every missing piece is a structured failure with a log
+  /// reason — never a silent fallback to a system Node or repo layout.
+  Future<bool> _spawnFromGeneration() async {
+    final runtime = BundledNodeRuntime.instance;
+    final probe = await runtime.resolve();
+    if (!probe.isReady) {
+      AppLog.e(
+          'gateway-process', 'bundled Node unavailable: ${probe.message}');
+      return false;
+    }
+    final generations = GatewayGenerations(runtime);
+    final gen = await generations.activeGeneration();
+    if (gen == null) {
+      AppLog.e('gateway-process',
+          'Letta runtime not installed (no active generation) — install '
+          'it via Settings → AI');
+      return false;
+    }
+    final env = await runtime.childEnvironment();
+    if (env == null) {
+      AppLog.e('gateway-process',
+          'bundled Node environment unavailable: ${probe.message}');
+      return false;
+    }
+    // The compiled stdio MCP server staged next to the exe — the gateway
+    // mounts it directly (no Dart SDK involved on the user's machine).
+    final mcpExe = File(p.join(
+        p.dirname(Platform.resolvedExecutable), 'mcp', 'bin',
+        'mcp_flightstudio_core.exe'));
+    if (mcpExe.existsSync()) {
+      env['FLIGHTSTUDIO_MCP_EXE'] = mcpExe.path;
+    } else {
+      AppLog.w('gateway-process',
+          'compiled MCP executable missing from the installation — the '
+          'agent will run without FlightStudio tools');
+    }
+    return await _launch(probe.nodeExe!, gen.entry, gen.dir, env);
+  }
+
+  /// Dev: the repo's agent_gateway on the system Node (developer machine).
+  Future<bool> _spawnDev() async {
     final gatewayDir = _locateGatewayDir();
     if (gatewayDir == null) return false;
     final entry = File(
@@ -203,7 +259,20 @@ class GatewayProcess {
 
     final node = await _findNode();
     if (node == null) return false;
+    return await _launch(node, entry.path, gatewayDir.path, {
+      ...Platform.environment,
+      'FS_LOG_DIR': AppLog.dirPath ?? Directory.systemTemp.path,
+    });
+  }
 
+  /// Common launch: fresh token, gateway env wiring, stdout/stderr capture
+  /// into the crash log, and the /health poll.
+  Future<bool> _launch(
+    String node,
+    String entry,
+    String workingDirectory,
+    Map<String, String> baseEnv,
+  ) async {
     try {
       // The gateway logger writes gateway-<date>.log into the shared log
       // directory (FS_LOG_DIR); stdout/stderr land in gateway-stdout-<date>
@@ -221,10 +290,10 @@ class GatewayProcess {
       final token = _generateToken();
       final process = await Process.start(
         node,
-        [entry.path],
-        workingDirectory: gatewayDir.path,
+        [entry],
+        workingDirectory: workingDirectory,
         environment: {
-          ...Platform.environment,
+          ...baseEnv,
           'FS_LOG_DIR': logDir,
           'FLIGHTSTUDIO_GATEWAY_TOKEN': token,
           ...await _flightStudioEnv(),
@@ -237,7 +306,7 @@ class GatewayProcess {
       ).openWrite(mode: FileMode.append);
       logSink.writeln(
         '${DateTime.now().toIso8601String()} [INFO ] [gateway-process]'
-            ' spawn pid=${process.pid} entry=${entry.path}',
+            ' spawn pid=${process.pid} entry=$entry',
       );
       process.stdout
           .transform(utf8.decoder)

@@ -1,0 +1,98 @@
+# Release staging for Windows x64 — the CI-01/CI-02 answer to the pre-release
+# audit: a manual (workflow_dispatch) job that builds EVERY runtime component on
+# the actual target platform and assembles the verified staging tree that
+# packaging (MSIX/zip) consumes as its only input.
+#
+# What it proves that the debug CI cannot:
+# - the gateway typecheck/tests pass on Windows (Linux-only gateway tests miss
+#   win path/env/native-DLL behavior),
+# - the stdio MCP server AOT-compiles with its sqlite3 build hooks and serves
+#   a real tools/list over stdio,
+# - the release runner + bundled Node + gateway template + MCP bundle assemble
+#   into a self-contained tree with zero dev-SDK dependencies.
+#
+# No signing, no publishing — the artifact is a staging tree, human review
+# gates everything after this.
+name: release-staging
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  stage-windows-x64:
+    name: Stage Windows x64 release tree
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.50.3
+
+      # Exact pin — the CI gateway job and the bundled runtime must be the
+      # same Node build (runtime/node-runtime-lock.json).
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.24.0
+
+      - name: Flutter analyze
+        run: flutter analyze --no-pub
+
+      - name: Flutter tests
+        run: flutter test
+
+      - name: Gateway install
+        working-directory: agent_gateway
+        run: npm ci
+
+      - name: Audit production dependencies (high+)
+        working-directory: agent_gateway
+        run: npm audit --omit=dev --audit-level=high --registry=https://registry.npmjs.org
+
+      - name: Gateway typecheck + build
+        working-directory: agent_gateway
+        run: npm run build
+
+      - name: Gateway tests (Windows — catches win path/env/native issues)
+        working-directory: agent_gateway
+        run: npm test
+
+      - name: Build the stdio MCP executable
+        run: dart build cli -t bin/mcp_flightstudio_core.dart -o build/mcp-build/
+
+      # The compiled server must actually serve: initialize -> tools/list.
+      - name: MCP stdio smoke probe
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path 'build/mcp-build/bundle/bin/mcp_flightstudio_core.exe'
+          $init = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}'
+          $list = '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+          $all = ("$init`n$list`n" | & $exe) -join "`n"
+          if ($all -notmatch 'flightstudio-core') { Write-Error "MCP init response unexpected: $all"; exit 1 }
+          if ($all -notmatch 'sim_write') { Write-Error "tools/list response missing tools: $all"; exit 1 }
+          Write-Host 'MCP stdio probe: initialize + tools/list OK'
+
+      - name: Build the Flutter release runner
+        run: flutter build windows --release
+
+      - name: Assemble the staging tree
+        shell: pwsh
+        run: |
+          & scripts/stage-windows-release.ps1 -StageRoot build/stage-win-x64 `
+            -Commit "$env:GITHUB_SHA" -FlutterVersion "3.50.3" -NodeVersion "22.24.0"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Upload the staging tree
+        uses: actions/upload-artifact@v4
+        with:
+          name: flight-studio-win-x64-release-stage
+          path: build/stage-win-x64
+          retention-days: 14
