@@ -202,7 +202,10 @@ class GatewayProcess {
   ) {
     final exe = identity.executablePath;
     if (exe == null) return false;
-    final exeName = p.basename(exe).toLowerCase();
+    // basename on the forward-slashed form: p.basename is context-sensitive,
+    // so a Windows-style path fed on a POSIX host would never split into the
+    // image name and every identity would read as foreign.
+    final exeName = p.basename(exe.replaceAll('\\', '/')).toLowerCase();
     if (exeName != 'node.exe' && exeName != 'node') return false;
     if (bundledNodeRoot != null && _isPathWithin(exe, bundledNodeRoot)) {
       return true; // our runtime's node — everything it runs is ours
@@ -215,12 +218,16 @@ class GatewayProcess {
     return runsOwnEntry || runsGeneration;
   }
 
-  /// Whether [candidate] equals [root] or lies inside it (both normalized,
-  /// case-insensitive — Windows paths).
+  /// Whether [candidate] equals [root] or lies inside it (normalized and
+  /// case-insensitive, compared on forward slashes so the result does not
+  /// depend on the host path context).
   static bool _isPathWithin(String candidate, String root) {
-    final c = p.normalize(candidate).toLowerCase();
-    final r = p.normalize(root).toLowerCase();
-    return c == r || c.startsWith('$r${Platform.pathSeparator}'.toLowerCase());
+    // Normalize FIRST (the context may rewrite separators), then unify to
+    // forward slashes — normalizing after the rewrite would convert them
+    // straight back on Windows.
+    final c = p.normalize(candidate).replaceAll('\\', '/').toLowerCase();
+    final r = p.normalize(root).replaceAll('\\', '/').toLowerCase();
+    return c == r || c.startsWith('$r/');
   }
 
   /// One-shot PowerShell CIM probe for a process's image path and command

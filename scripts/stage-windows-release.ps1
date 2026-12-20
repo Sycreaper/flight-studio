@@ -27,6 +27,12 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 if (-not $RepoRoot) { $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path }
+# The SHA256SUMS writer strips this prefix from each staged file's absolute
+# FullName — a relative stage root would silently corrupt every manifest
+# entry, so normalize it to an absolute path before any use.
+if (-not [System.IO.Path]::IsPathRooted($StageRoot)) {
+    $StageRoot = [System.IO.Path]::GetFullPath((Join-Path $RepoRoot $StageRoot))
+}
 $RunnerOut = Join-Path $RepoRoot 'build\windows\x64\runner\Release'
 $McpBuild  = Join-Path $RepoRoot 'build\mcp-build\bundle'
 $Gateway   = Join-Path $RepoRoot 'agent_gateway'
