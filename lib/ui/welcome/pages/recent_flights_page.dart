@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../data/settings/settings_controller.dart';
 import '../../../features/flights/flight_repository.dart';

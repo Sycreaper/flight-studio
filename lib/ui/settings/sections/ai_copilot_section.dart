@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../data/ai/gateway_process.dart';
 import '../../../data/ai/letta_cli_service.dart';

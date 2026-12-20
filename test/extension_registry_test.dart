@@ -13,7 +13,7 @@ import 'package:flight_studio/sim/simulator_connector.dart';
 import 'package:flight_studio/sim/xplane/xplane_connector.dart';
 import 'package:flight_studio/ui/shell/tabs/app_tab_controller.dart';
 import 'package:flight_studio/ui/shell/tabs/tab_registry.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// Counts listener notifications on a registry.

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Design tokens specific to Flight Studio, layered on top of [ThemeData].
 ///
