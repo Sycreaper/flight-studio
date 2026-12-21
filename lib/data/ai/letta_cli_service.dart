@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 import 'bundled_node_runtime.dart';
 import 'gateway_generation.dart';
 import 'gateway_process.dart';
+import 'install_log.dart';
 
 /// Result of one Letta runtime detection pass.
 class LettaCliStatus {
@@ -63,7 +64,7 @@ class LettaCliException implements Exception {
 /// private Node.js + npm (`runtime/node/`, SHA256-verified official ZIP) and
 /// an immutable gateway template (`agent_gateway/` with `package.json`,
 /// `package-lock.json`, built `dist/`). "Install" copies the template into a
-/// user-writable generation under `<app-support>/ai-runtime/generations/`
+/// user-writable generation under `%USERPROFILE%\FlightStudio\ai-runtime\generations/`
 /// and installs the production dependencies with the BUNDLED npm — the user
 /// never installs Node, runs a terminal, or touches global npm. Installs
 /// float within the `^0.34` line (the user stays on Letta Code updates) with
@@ -145,103 +146,133 @@ class LettaCliService {
   /// Streams npm output line by line. Throws [LettaCliException] on failure;
   /// a failed generation is removed so a retry starts clean.
   Future<void> install({void Function(String line)? onOutput}) async {
-    final probe = await _runtime.resolve();
-    final template = await _generations.resolveTemplate();
-    if (template == null) {
-      throw LettaCliException(
-        'gateway template missing from the installation '
-        '(agent_gateway/package.json, package-lock.json or dist/index.js)',
-        const [],
-      );
-    }
-
-    // Dev layout (no bundled runtime, repo checkout): install means the
-    // repo workflow. Explicit dev branch, never reachable from a release
-    // build (kReleaseMode pins allowDevFallback false). npm ci rips
-    // node_modules out from under a LIVE gateway (the running process
-    // crashes mid-require) — stop it first, exactly like the release
-    // branch stops the active generation.
-    if (!probe.isReady && _runtime.allowDevFallback) {
-      await GatewayProcess.instance.stop();
-      await _devInstall(template, onOutput);
-      return;
-    }
-
-    if (!probe.isReady) {
-      throw LettaCliException(
-        probe.message ?? 'Bundled Node.js runtime unavailable',
-        const [],
-      );
-    }
-    final env = await _runtime.childEnvironment();
-    if (env == null) {
-      throw LettaCliException(
-        probe.message ?? 'Bundled Node.js runtime environment unavailable',
-        const [],
-      );
-    }
-    final key = await _generations.computeKey(template, probe);
-    final genDir = await _generations.stageFresh(key);
-
-    // npm ci replaces node_modules wholesale — never under a live gateway.
-    // Stop it first when the new generation is the active one.
-    final active = await _generations.activeGeneration();
-    if (active != null && active.key == key) {
-      await GatewayProcess.instance.stop();
-    }
-
+    // Every attempt persists its full output to letta-install.log next to
+    // the app logs — the streamed UI lines are ephemeral, the file is the
+    // evidence when a machine we cannot reach fails to install.
+    final log = InstallLog('letta install');
+    final emit = log.tee(onOutput);
+    await log.begin();
+    var detailed = false;
     try {
-      await _runNpm(
-        probe,
-        env,
-        genDir,
-        ['ci', '--omit=dev', '--engine-strict', '--no-fund'],
-        failureMessage: 'Letta dependency install failed',
-        onOutput: onOutput,
-      );
+      final probe = await _runtime.resolve();
+      final template = await _generations.resolveTemplate();
+      if (template == null) {
+        throw LettaCliException(
+          'gateway template missing from the installation '
+          '(agent_gateway/package.json, package-lock.json or dist/index.js)',
+          const [],
+        );
+      }
 
-      // Float to the newest in-range Letta Code (user upgrade path). A
-      // float failure keeps the lockfile baseline — the smoke probe decides
-      // what actually landed.
+      // Dev layout (no bundled runtime, repo checkout): install means the
+      // repo workflow. Explicit dev branch, never reachable from a release
+      // build (kReleaseMode pins allowDevFallback false). npm ci rips
+      // node_modules out from under a LIVE gateway (the running process
+      // crashes mid-require) — stop it first, exactly like the release
+      // branch stops the active generation.
+      if (!probe.isReady && _runtime.allowDevFallback) {
+        await GatewayProcess.instance.stop();
+        log.line('mode=dev layout — npm ci + build in the repo');
+        await _devInstall(template, emit);
+        await log.end('success (dev layout)');
+        return;
+      }
+
+      if (!probe.isReady) {
+        throw LettaCliException(
+          probe.message ?? 'Bundled Node.js runtime unavailable',
+          const [],
+        );
+      }
+      final env = await _runtime.childEnvironment();
+      if (env == null) {
+        throw LettaCliException(
+          probe.message ?? 'Bundled Node.js runtime environment unavailable',
+          const [],
+        );
+      }
+      final key = await _generations.computeKey(template, probe);
+      final genDir = await _generations.stageFresh(key);
+      log.line('mode=release generation — node ${probe.nodeVersion} / '
+          'npm ${probe.npmVersion}');
+      log.line('key=$key');
+      log.line('genDir=$genDir');
+
+      // npm ci replaces node_modules wholesale — never under a live gateway.
+      // Stop it first when the new generation is the active one.
+      final active = await _generations.activeGeneration();
+      if (active != null && active.key == key) {
+        await GatewayProcess.instance.stop();
+        log.line('stopped the live gateway (its generation is being replaced)');
+      }
+
       try {
         await _runNpm(
           probe,
           env,
           genDir,
-          ['install', '$packageName@$floatSpec', '--engine-strict',
-           '--omit=dev', '--no-fund'],
-          failureMessage: 'Letta Code float failed',
-          onOutput: onOutput,
+          ['ci', '--omit=dev', '--engine-strict', '--no-fund'],
+          failureMessage: 'Letta dependency install failed',
+          onOutput: emit,
         );
-      } on LettaCliException catch (e) {
-        onOutput?.call(
-            '[flight-studio] staying on the lockfile baseline (${e.message})');
-      }
 
-      final lettaVersion = await _generations.smokeVerify(
-        genDir: genDir,
-        env: env,
-      );
-      await _generations.markInstalled(
-        key: key,
-        genDir: genDir,
-        lettaVersion: lettaVersion,
-      );
-      await _generations.activate(key);
-      onOutput?.call(
-          '[flight-studio] Letta Code $lettaVersion installed and activated');
-    } on LettaCliException {
-      await _generations.remove(key);
+        // Float to the newest in-range Letta Code (user upgrade path). A
+        // float failure keeps the lockfile baseline — the smoke probe decides
+        // what actually landed.
+        try {
+          await _runNpm(
+            probe,
+            env,
+            genDir,
+            ['install', '$packageName@$floatSpec', '--engine-strict',
+             '--omit=dev', '--no-fund'],
+            failureMessage: 'Letta Code float failed',
+            onOutput: emit,
+          );
+        } on LettaCliException catch (e) {
+          emit(
+              '[flight-studio] staying on the lockfile baseline (${e.message})');
+        }
+
+        final lettaVersion = await _generations.smokeVerify(
+          genDir: genDir,
+          env: env,
+        );
+        await _generations.markInstalled(
+          key: key,
+          genDir: genDir,
+          lettaVersion: lettaVersion,
+        );
+        await _generations.activate(key);
+        emit(
+            '[flight-studio] Letta Code $lettaVersion installed and activated');
+        await log.end('success: letta-code $lettaVersion (key $key)');
+      } on LettaCliException catch (e) {
+        detailed = true;
+        log.line('FAILED: ${e.message}');
+        for (final tailLine in e.outputTail) {
+          log.line('  $tailLine');
+        }
+        await _generations.remove(key);
+        await log.end('failure (generation $key removed)');
+        rethrow;
+      } on GatewayGenerationException catch (e) {
+        detailed = true;
+        log.line('FAILED: ${e.message}');
+        await _generations.remove(key);
+        await log.end('failure (generation $key removed)');
+        throw LettaCliException(e.message, const []);
+      }
+    } on Object catch (e) {
+      if (!detailed) log.line('FAILED: $e');
+      await log.end('failure');
       rethrow;
-    } on GatewayGenerationException catch (e) {
-      await _generations.remove(key);
-      throw LettaCliException(e.message, const []);
     }
   }
 
   /// Uninstalls the Letta runtime. Release: stops the gateway tree and
   /// removes every app-owned generation under
-  /// `<app-support>/ai-runtime/generations/` plus the active pointer —
+  /// `%USERPROFILE%\FlightStudio\ai-runtime\generations/` plus the active pointer —
   /// the bundled Node runtime, the app-private npm cache, global npm
   /// state and `~/.letta` are NOT touched (the separate "delete agent
   /// data" action owns the latter). Dev (repo checkout): the runtime
@@ -249,39 +280,52 @@ class LettaCliService {
   /// processes hold the native modules open on Windows) and remove that
   /// tree; "install" rebuilds it with npm ci.
   Future<void> uninstall({void Function(String line)? onOutput}) async {
-    // A live gateway (and its Letta app-server child) holds node_modules'
-    // native binaries open — stop the tree before deleting anything.
-    await GatewayProcess.instance.stop();
-    final probe = await _runtime.resolve();
-    if (!probe.isReady && _runtime.allowDevFallback) {
-      final template = await _generations.resolveTemplate();
-      if (template != null) {
-        final nodeModules = Directory(p.join(template.path, 'node_modules'));
-        if (nodeModules.existsSync()) {
-          var removed = false;
-          for (var attempt = 0; attempt < 6 && !removed; attempt++) {
-            try {
-              await nodeModules.delete(recursive: true);
-              removed = true;
-            } on FileSystemException {
-              // A dying child still holds a handle — brief retry.
-              await Future<void>.delayed(const Duration(milliseconds: 500));
+    final log = InstallLog('letta uninstall');
+    final emit = log.tee(onOutput);
+    await log.begin();
+    try {
+      // A live gateway (and its Letta app-server child) holds node_modules'
+      // native binaries open — stop the tree before deleting anything.
+      await GatewayProcess.instance.stop();
+      final probe = await _runtime.resolve();
+      if (!probe.isReady && _runtime.allowDevFallback) {
+        final template = await _generations.resolveTemplate();
+        if (template != null) {
+          final nodeModules = Directory(p.join(template.path, 'node_modules'));
+          if (nodeModules.existsSync()) {
+            var removed = false;
+            for (var attempt = 0; attempt < 6 && !removed; attempt++) {
+              try {
+                await nodeModules.delete(recursive: true);
+                removed = true;
+              } on FileSystemException {
+                // A dying child still holds a handle — brief retry.
+                await Future<void>.delayed(const Duration(milliseconds: 500));
+              }
+            }
+            if (!removed) {
+              log.line('FAILED: node_modules still locked after retries');
+              await log.end('failure (dev layout, files locked)');
+              throw LettaCliException(
+                'node_modules could not be fully removed — a process may '
+                'still hold files open. Close Flight Studio and retry.',
+                const [],
+              );
             }
           }
-          if (!removed) {
-            throw LettaCliException(
-              'node_modules could not be fully removed — a process may '
-              'still hold files open. Close Flight Studio and retry.',
-              const [],
-            );
-          }
         }
+        emit('[flight-studio] dev runtime removed (node_modules)');
+        await log.end('success (dev layout)');
+        return;
       }
-      onOutput?.call('[flight-studio] dev runtime removed (node_modules)');
-      return;
+      await _generations.removeAll();
+      emit('[flight-studio] Letta runtime removed');
+      await log.end('success (generations removed)');
+    } on Object catch (e) {
+      log.line('FAILED: $e');
+      await log.end('failure');
+      rethrow;
     }
-    await _generations.removeAll();
-    onOutput?.call('[flight-studio] Letta runtime removed');
   }
 
   /// Opens the Node.js download page in the user's default browser (dev

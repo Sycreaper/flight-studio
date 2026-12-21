@@ -12,9 +12,10 @@ import 'bundled_node_runtime.dart';
 /// The installation ships an immutable template (`agent_gateway/` next to the
 /// exe: `package.json` + `package-lock.json` + built `dist/`). The first
 /// "Install Letta" copies that template into a fresh generation under
-/// `<app-support>/ai-runtime/generations/<key>/` and runs `npm ci --omit=dev`
-/// with the bundled Node/npm; only a generation that passed the smoke probe
-/// gets an `installed.json`, and only then does `active.json` point at it.
+/// `%USERPROFILE%\FlightStudio\ai-runtime\generations\<key>/` and runs
+/// `npm ci --omit=dev` with the bundled Node/npm; only a generation that
+/// passed the smoke probe gets an `installed.json`, and only then does
+/// `active.json` point at it.
 /// The gateway always runs from the ACTIVE generation — never from the
 /// read-only install dir, never from a global npm prefix.
 ///
@@ -253,7 +254,8 @@ class GatewayGenerations {
   }
 
   /// Uninstall: every generation + the active pointer. Touches NOTHING
-  /// outside `<app-support>/ai-runtime` (no global npm, no ~/.letta).
+  /// outside `%USERPROFILE%\FlightStudio\ai-runtime` (no global npm, no
+  /// ~/.letta).
   Future<void> removeAll() async {
     try {
       final root = await _generationsRoot();

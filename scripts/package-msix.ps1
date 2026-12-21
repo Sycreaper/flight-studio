@@ -141,7 +141,9 @@ $manifest = @"
 <?xml version="1.0" encoding="utf-8"?>
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
          xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
-         xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities">
+         xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+         xmlns:desktop6="http://schemas.microsoft.com/appx/manifest/desktop/windows10/6"
+         IgnorableNamespaces="desktop6">
   <Identity Name="$IdentityName"
             Version="$Version"
             Publisher="$Publisher"
@@ -150,6 +152,14 @@ $manifest = @"
     <DisplayName>$DisplayName</DisplayName>
     <PublisherDisplayName>$DisplayName</PublisherDisplayName>
     <Logo>Assets\Square150x150Logo.png</Logo>
+    <!-- The app does real file IO in AppData (SQLite WAL, logs, settings).
+         Default AppData virtualization redirects those writes into
+         %LOCALAPPDATA%\Packages\<pfn>\LocalCache\... — a write-time-copy
+         filter that is fragile under heavy IO and adds ~60 characters to
+         every path, which alone pushed the npm dependency tree past MAX_PATH
+         on machines without long-path support. Full-trust desktop apps with
+         real data locations disable it. -->
+    <desktop6:FileSystemWriteVirtualization>disabled</desktop6:FileSystemWriteVirtualization>
   </Properties>
   <Dependencies>
     <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
@@ -167,6 +177,9 @@ $manifest = @"
   </Applications>
   <Capabilities>
     <rescap:Capability Name="runFullTrust" />
+    <!-- Required by desktop6:FileSystemWriteVirtualization=disabled (they
+         are a documented pair; MakeAppx rejects one without the other). -->
+    <rescap:Capability Name="unvirtualizedResources" />
   </Capabilities>
 </Package>
 "@

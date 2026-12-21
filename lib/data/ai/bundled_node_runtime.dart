@@ -39,15 +39,37 @@ class BundledNodeRuntime {
 
   BundledNodeProbe? _probeCache;
 
-  /// Root of the ai-runtime tree under the user-writable app-support
-  /// directory (generations, npm cache/config/prefix, temp).
+  /// Root of the app-owned writable runtime tree (generations, npm
+  /// cache/config/prefix, temp).
+  ///
+  /// NOT the AppData app-support directory — two measured reasons:
+  /// - Packaged (MSIX) installs virtualize AppData writes into
+  ///   `%LOCALAPPDATA%\Packages\<pfn>\LocalCache\...`, which adds ~60
+  ///   characters to every path. The npm dependency tree's deepest relative
+  ///   path is 159 characters, so the virtualized base pushes files past the
+  ///   MAX_PATH limit on machines without long-path support (the default)
+  ///   and `npm ci` fails mid-extraction.
+  /// - Even unvirtualized AppData paths leave almost no margin.
+  /// `%USERPROFILE%` is never virtualized and stays short; the dir is
+  /// app-owned (created on demand, removed by the in-app uninstall entry).
   Future<String> aiRuntimeRoot() async =>
-      p.join(await _supportDir(), 'ai-runtime');
+      p.join(await _runtimeBaseDir(), 'ai-runtime');
 
   Future<String> npmCacheDir() async => p.join(await aiRuntimeRoot(), 'npm-cache');
   Future<String> npmConfigDir() async => p.join(await aiRuntimeRoot(), 'npm-config');
   Future<String> npmPrefixDir() async => p.join(await aiRuntimeRoot(), 'npm-prefix');
   Future<String> tempDir() async => p.join(await aiRuntimeRoot(), 'temp');
+
+  /// The base for the runtime tree: tests override it via [forTest];
+  /// production uses `%USERPROFILE%\FlightStudio` (falling back to the
+  /// app-support directory when USERPROFILE is unavailable).
+  Future<String> _runtimeBaseDir() async {
+    final override = _supportDirOverride;
+    if (override != null) return override;
+    final home = Platform.environment['USERPROFILE'];
+    if (home == null || home.isEmpty) return _supportDir();
+    return p.join(home, 'FlightStudio');
+  }
 
   /// Resolves and probes the bundled runtime. Never throws: every failure
   /// becomes a structured [BundledNodeProbe] the UI can render.
