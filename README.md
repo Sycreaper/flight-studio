@@ -234,13 +234,57 @@ third-party developers can add functionality safely without forking the app:
 | macOS / Linux / Web | Not in CI | Not verified — do not assume they work |
 
 - Required to build from source: Flutter 3.50 stable (or the matching
-  Dart 3.14 SDK). No prebuilt installers are published yet; the
-  `release-staging` workflow assembles the full Windows tree.
+  Dart 3.14 SDK). The `release-staging` workflow assembles the full
+  Windows tree; `release` publishes tagged builds.
 - Users of a packaged build need NOTHING extra for the AI stack: the
   bundled Node.js runtime ships inside the app and Settings → AI installs
   the Letta runtime with it.
 - Optional: an X-Plane 12 install for live telemetry and control
   (12.1.1+ for telemetry; 12.1.4+ for commands).
+
+### Install the app (Early Access preview)
+
+Windows x64 only. The packaged build is self-contained — it ships its own
+Node.js runtime; no SDKs, no global installs, no admin rights beyond one
+certificate-trust command.
+
+1. Download **two** files from the
+   [latest pre-release](https://github.com/Sycreaper/flight-studio/releases):
+   `FlightStudio-<version>-win-x64.msix` and `flight-studio-earlyaccess.cer`
+   (the certificate the build was signed with — you only trust it once; the
+   same certificate signs every preview build).
+2. Trust the preview certificate (admin PowerShell, run in the folder the
+   files were downloaded to):
+
+   ```powershell
+   Import-Certificate -FilePath .\flight-studio-earlyaccess.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople
+   ```
+
+3. Install the app:
+
+   ```powershell
+   Add-AppxPackage -Path .\FlightStudio-<version>-win-x64.msix
+   ```
+
+4. Launch Flight Studio → Settings → AI → **Install Letta** — one online
+   install of the locked dependency tree, performed by the app's bundled
+   npm into `%USERPROFILE%\FlightStudio` (no dev tools required).
+5. Add your model API key under Settings → API keys (BYOK) and start
+   chatting.
+
+- **Updating**: install the next preview's MSIX over the current one — same
+  certificate, no extra steps. Builds signed with a different certificate
+  (for example after the real Partner Center identity lands) need the new
+  `.cer` trusted once.
+- **Security software**: aggressive AV products (e.g. 360) may block the
+  dependency install's native components. Add `C:\Users\<you>\FlightStudio`
+  to the AV's trust list and retry. Every install attempt's full npm output
+  is written to
+  `%APPDATA%\Flight Studio\Flight Studio\logs\letta-install.log` — attach
+  it (redacted) when reporting install failures.
+- **Uninstall**: remove the app like any MSIX app; the AI runtime under
+  `%USERPROFILE%\FlightStudio` is removed from Settings → AI → Uninstall
+  Letta, or delete the folder manually.
 
 ### Start the AI service (copilot)
 

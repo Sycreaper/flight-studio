@@ -1,22 +1,25 @@
 # Release pipeline for Windows x64 — turns the verified staging tree into a
-# signed, downloadable MSIX for the GitHub Early Access pre-release.
+# signed, downloadable MSIX and publishes it as a GitHub pre-release.
 #
-# Dispatch-only for now: the publish step stays a deliberate, human-run
-# `gh release create` (CI-07 — no automated publishing). The tag trigger,
-# the reusable staging core, the environment-protected signing job and
-# SHA-pinned actions arrive with the Phase-1 rework (CI-03/CI-04).
-#
-# The signing certificate arrives through repository secrets and never
-# persists: MSIX_PFX_B64 (base64 PFX) + MSIX_PFX_PASSWORD are decoded into
-# RUNNER_TEMP, imported into the user cert store, and the PFX file is
-# deleted in the same step. Only the public .cer ever leaves the runner.
+# Pushing a `v*` tag IS the human gate: the maintainer decides to release by
+# pushing the tag, and the workflow publishes the signed artifact
+# automatically. Manual dispatch stays available for dry runs (no publish).
+# Release notes carry version information only — installation instructions
+# live in README ("Install the app (Early Access preview)"), never in the
+# notes. The signing certificate arrives through repository secrets and
+# never persists: MSIX_PFX_B64 + MSIX_PFX_PASSWORD are decoded into
+# RUNNER_TEMP, imported, and the PFX file deleted in the same step — only
+# the public .cer ever leaves the runner.
 name: release
 
 on:
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   release-windows-x64:
@@ -147,3 +150,29 @@ jobs:
           name: flight-studio-win-x64-release
           path: build/release-assets
           retention-days: 14
+
+      # Tag pushes publish directly (pushing the tag IS the maintainer's
+      # release decision); manual dispatch runs stop here (artifact only).
+      - name: Publish the GitHub pre-release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        if: ${{ github.ref_type == 'tag' }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $msix = 'build/release-assets/FlightStudio-0.1.0.0-win-x64.msix'
+          $hash = (Get-FileHash $msix -Algorithm SHA256).Hash.ToLower()
+          $notes = "Flight Studio $tag — Early Access preview (Windows x64).`n`n" +
+            "Self-contained build: bundled Node.js runtime, gateway and stdio MCP server; " +
+            "the Letta runtime installs in one click from Settings -> AI.`n`n" +
+            "In this build: chat copilot (BYOK), airport briefings, charts & weather, " +
+            "navdata import, live X-Plane 12 telemetry and approval-gated simulator control.`n`n" +
+            "Install instructions: README -> ""Install the app (Early Access preview)"".`n`n" +
+            "MSIX SHA256: $hash"
+          gh release create "$tag" `
+            'build/release-assets/FlightStudio-0.1.0.0-win-x64.msix' `
+            'build/release-assets/flight-studio-earlyaccess.cer' `
+            'build/release-assets/SHA256SUMS.txt' `
+            --prerelease `
+            --title "Flight Studio $tag (Early Access)" `
+            --notes $notes
