@@ -39,7 +39,7 @@ jobs:
       # Exact pin — CI, tests and the bundled runtime must be the same Node
       # build (runtime/node-runtime-lock.json).
       - name: Set up Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22.24.0
 
