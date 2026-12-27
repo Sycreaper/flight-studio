@@ -1,7 +1,7 @@
 name: flight_studio
 description: "Open-source AI flight agent workbench for X-Plane 12. Chat with a Letta-powered copilot grounded in real navdata — live telemetry, airport briefings, charts and weather, with approval-gated simulator control."
 publish_to: 'none'
-version: 0.1.0+2
+version: 0.1.0+3
 
 homepage: https://github.com/Sycreaper/flight-studio
 repository: https://github.com/Sycreaper/flight-studio

@@ -275,7 +275,10 @@ export class LettaRuntime extends EventEmitter {
     /// [ensureDefaultAgent]; no external switching exists.
     private async ensureDefaultAgent(): Promise<string | null> {
         const client = this.client!;
-        const id = await ensureAgent(client);
+        const id = await ensureAgent(
+            client,
+            (message) => log.info("agent-manager", message),
+        );
         this.agentId = id;
         return id;
     }
