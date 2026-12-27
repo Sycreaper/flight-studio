@@ -81,9 +81,20 @@ jobs:
           channel: stable
           cache: true
 
+      # Exact pin — the staged install helper ships next to the bundled
+      # runtime and must be tested with the same Node build.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.24.0
+
       - run: flutter pub get
 
       - run: dart run build_runner build --delete-conflicting-outputs
+
+      # The install helper gates every packaged npm invocation — test it on
+      # the target platform (the suite mocks the spawn layer, but exercises
+      # real fs/env semantics that Linux cannot).
+      - run: node --test scripts/letta-msix.test.cjs
 
       - run: flutter build windows --debug
 

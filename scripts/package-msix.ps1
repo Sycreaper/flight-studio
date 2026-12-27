@@ -48,6 +48,7 @@ $required = @(
     'flutter_windows.dll',
     'data',
     'runtime\node\node.exe',
+    'runtime\node\letta-msix.cjs',
     'runtime\node\node_modules\npm\bin\npm-cli.js',
     'runtime\node\node-runtime-manifest.json',
     'agent_gateway\package.json',
@@ -67,11 +68,17 @@ foreach ($rel in $required) {
 }
 Write-Host "Stage verified: $($required.Count)/$($required.Count) required artifacts present."
 
-# --- version: pubspec 0.1.0+1 -> MSIX 0.1.0.0 (4th segment stays 0 for Store) --
+# --- version: pubspec 0.1.0+2 -> MSIX 0.1.0.2 -----------------------------------
+# The 4th MSIX segment uses the pubspec BUILD number (+N): MSIX in-place
+# upgrades require strictly increasing version numbers, so same-app-version
+# rebuilds (preview.2 over preview.1) must differ. A future Microsoft Store
+# identity is a NEW package family with its own version line (Store rules
+# keep the 4th segment 0 there) — not affected by this sideload scheme.
 if (-not $Version) {
-    $versionLine = (Select-String -LiteralPath (Join-Path $RepoRoot 'pubspec.yaml') -Pattern '^version:\s*(\d+)\.(\d+)\.(\d+)').Matches[0]
+    $versionLine = (Select-String -LiteralPath (Join-Path $RepoRoot 'pubspec.yaml') -Pattern '^version:\s*(\d+)\.(\d+)\.(\d+)(?:\+(\d+))?').Matches[0]
     if (-not $versionLine) { Write-Error 'Could not parse the version from pubspec.yaml.'; exit 1 }
-    $Version = "$($versionLine.Groups[1].Value).$($versionLine.Groups[2].Value).$($versionLine.Groups[3].Value).0"
+    $build = if ($versionLine.Groups[4].Success) { $versionLine.Groups[4].Value } else { '0' }
+    $Version = "$($versionLine.Groups[1].Value).$($versionLine.Groups[2].Value).$($versionLine.Groups[3].Value).$build"
 }
 Write-Host "Package identity: $IdentityName, $Publisher, version $Version"
 

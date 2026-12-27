@@ -70,6 +70,7 @@ Assert-File (Join-Path $Gateway 'dist\index.js') 'gateway dist/index.js'
 Copy-Item -LiteralPath (Join-Path $Gateway 'package.json') -Destination $gwDest
 Copy-Item -LiteralPath (Join-Path $Gateway 'package-lock.json') -Destination $gwDest
 Copy-Item -Path (Join-Path $Gateway 'dist') -Destination $gwDest -Recurse -Force
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'letta-msix.cjs') -Destination (Join-Path $StageRoot 'runtime\node\letta-msix.cjs') -ErrorAction Stop
 
 # --- 4. Compiled stdio MCP bundle (bin/ + lib/ layout is load-bearing) ---------
 $mcpDest = Join-Path $StageRoot 'mcp'
@@ -91,6 +92,7 @@ $required = @(
     (Join-Path $StageRoot 'flutter_windows.dll'),
     (Join-Path $StageRoot 'data'),
     (Join-Path $StageRoot 'runtime\node\node.exe'),
+    (Join-Path $StageRoot 'runtime\node\letta-msix.cjs'),
     (Join-Path $StageRoot 'runtime\node\node_modules\npm\bin\npm-cli.js'),
     (Join-Path $StageRoot 'runtime\node\LICENSE'),
     (Join-Path $StageRoot 'agent_gateway\package.json'),

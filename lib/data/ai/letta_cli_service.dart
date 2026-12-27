@@ -422,6 +422,11 @@ class LettaCliService {
   // ── Release internals ─────────────────────────────────────────────────────
 
   /// Runs one npm command with the bundled Node, streaming output lines.
+  /// Runs one npm command via [startNpm]. NOTE: packaged installs route
+  /// through the staged letta-msix helper, which only accepts `ci` and
+  /// `install` as the first npm argument — adding any OTHER npm subcommand
+  /// here (cache, prune, …) must extend the helper's allowlist in
+  /// scripts/letta-msix.cjs in the same change.
   Future<void> _runNpm(
     BundledNodeProbe probe,
     Map<String, String> env,

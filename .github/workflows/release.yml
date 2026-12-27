@@ -91,6 +91,11 @@ jobs:
       - name: Build the Flutter release runner
         run: flutter build windows --release
 
+      # The staged install helper gates every packaged npm invocation and the
+      # generation smoke verify — a broken helper must never reach an MSIX.
+      - name: Install-helper tests (Windows)
+        run: node --test scripts/letta-msix.test.cjs
+
       - name: Assemble the staging tree
         shell: pwsh
         run: |
@@ -123,22 +128,28 @@ jobs:
       # Identity is the Early Access placeholder until the real Partner
       # Center identity lands (MSIX-08) — a re-sign with the real identity is
       # expected; early users reinstall once when it changes.
+      # The MSIX version derives from pubspec (0.1.0+2 -> 0.1.0.2) inside
+      # package-msix.ps1; the filename must match it exactly.
       - name: Package + sign the MSIX
         shell: pwsh
         run: |
+          $v = (Select-String -LiteralPath pubspec.yaml -Pattern '^version:\s*(\S+)').Matches[0].Groups[1].Value
+          $msixVersion = $v -replace '\+', '.'
           & scripts/package-msix.ps1 -StageRoot "build/stage-win-x64" `
-            -OutFile "build/release/FlightStudio-0.1.0.0-win-x64.msix" `
+            -OutFile "build/release/FlightStudio-$msixVersion-win-x64.msix" `
             -IdentityName "FlightStudioEarlyAccess" `
             -Publisher "CN=FlightStudioEarlyAccess" `
             -CertThumbprint "${{ steps.import-cert.outputs.thumbprint }}"
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          "MSIX_VERSION=$msixVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+        id: pack
 
       - name: Collect the release files
         shell: pwsh
         run: |
           $out = 'build/release-assets'
           New-Item -ItemType Directory -Path $out -Force | Out-Null
-          Copy-Item 'build/release/FlightStudio-0.1.0.0-win-x64.msix' $out
+          Copy-Item "build/release/FlightStudio-${{ steps.pack.outputs.MSIX_VERSION }}-win-x64.msix" $out
           Copy-Item 'build/release/local-packaging-cert.cer' (Join-Path $out 'flight-studio-earlyaccess.cer')
           Copy-Item 'build/stage-win-x64/SHA256SUMS.txt' $out
           Copy-Item 'build/stage-win-x64/buildinfo.json' $out
@@ -160,17 +171,22 @@ jobs:
         if: ${{ github.ref_type == 'tag' }}
         run: |
           $tag = $env:GITHUB_REF_NAME
-          $msix = 'build/release-assets/FlightStudio-0.1.0.0-win-x64.msix'
+          $msixVersion = '${{ steps.pack.outputs.MSIX_VERSION }}'
+          $msix = "build/release-assets/FlightStudio-$msixVersion-win-x64.msix"
           $hash = (Get-FileHash $msix -Algorithm SHA256).Hash.ToLower()
           $notes = "Flight Studio $tag — Early Access preview (Windows x64).`n`n" +
             "Self-contained build: bundled Node.js runtime, gateway and stdio MCP server; " +
             "the Letta runtime installs in one click from Settings -> AI.`n`n" +
             "In this build: chat copilot (BYOK), airport briefings, charts & weather, " +
             "navdata import, live X-Plane 12 telemetry and approval-gated simulator control.`n`n" +
+            "Fixed in this preview: the Letta install on packaged (MSIX) builds — npm's " +
+            "lifecycle scripts could not re-execute the bundled Node inside WindowsApps " +
+            "(access denied); installs now probe that and fall back to a verified private " +
+            "copy automatically.`n`n" +
             "Install instructions: README -> ""Install the app (Early Access preview)"".`n`n" +
             "MSIX SHA256: $hash"
           gh release create "$tag" `
-            'build/release-assets/FlightStudio-0.1.0.0-win-x64.msix' `
+            $msix `
             'build/release-assets/flight-studio-earlyaccess.cer' `
             'build/release-assets/SHA256SUMS.txt' `
             --prerelease `

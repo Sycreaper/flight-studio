@@ -276,10 +276,11 @@ certificate-trust command.
   certificate, no extra steps. Builds signed with a different certificate
   (for example after the real Partner Center identity lands) need the new
   `.cer` trusted once.
-- **Security software**: aggressive AV products (e.g. 360) may block the
-  dependency install's native components. Add `C:\Users\<you>\FlightStudio`
-  to the AV's trust list and retry. Every install attempt's full npm output
-  is written to
+- **Install failures on preview.1**: npm's install scripts could not
+  re-execute the bundled Node.js inside the Windows install directory
+  (WindowsApps denies identity-less grandchild processes — preview.2
+  detects this automatically and works around it). Update to the latest
+  preview; every install attempt's full output is written to
   `%APPDATA%\Flight Studio\Flight Studio\logs\letta-install.log` — attach
   it (redacted) when reporting install failures.
 - **Uninstall**: remove the app like any MSIX app; the AI runtime under

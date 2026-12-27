@@ -145,7 +145,9 @@ class GatewayGenerations {
     }
     final result = await Process.run(
       nodeExe,
-      const ['-p', "require.resolve('@letta-ai/letta-code')"],
+      lettaMsixHelperAvailable(nodeExe)
+          ? [p.join(p.dirname(nodeExe), 'letta-msix.cjs'), 'verify']
+          : const ['-p', "require.resolve('@letta-ai/letta-code')"],
       workingDirectory: genDir,
       environment: env,
       includeParentEnvironment: false,
@@ -155,7 +157,7 @@ class GatewayGenerations {
     if (result.exitCode != 0) {
       final err = ((result.stderr as String).trim());
       throw GatewayGenerationException(
-          'letta-code did not resolve from the generation '
+          'Letta runtime probe failed in the generation '
           '(exit ${result.exitCode}): ${err.isEmpty ? 'no output' : err}');
     }
     final pkgFile =

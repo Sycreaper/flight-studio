@@ -8,6 +8,21 @@ snapshot).
 
 ## [Unreleased]
 
+### Fixed
+- **Letta install fails on packaged (MSIX) builds** — npm's lifecycle
+  scripts re-execute `node` through `cmd.exe`, and WindowsApps denies
+  identity-less grandchild processes (the documented package-identity
+  ACL), so every install died at node-pty's script with "access denied".
+  Installs now route through a staged install helper that probes whether
+  cmd can launch the bundled Node, and on denial runs npm from a
+  SHA256-verified private copy of the same `node.exe` in the app's
+  writable temp (no download, no admin, cleaned up after); activation
+  additionally loads the real `conpty.node` native module before a
+  generation is marked installed.
+- **MSIX version derivation** — the fourth segment now uses the pubspec
+  build number (`0.1.0+2` → `0.1.0.2`), so in-place upgrades to a same-
+  app-version preview actually increase the package version.
+
 ### Added
 - **Bundled Node.js runtime + self-contained AI stack** (Windows x64):
   the app-private Node 22.24.0 runtime (SHA256-pinned, staged by CI),

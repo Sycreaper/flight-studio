@@ -311,6 +311,23 @@ class BundledNodeProbe {
   bool get isReady => status == BundledNodeStatus.ready;
 }
 
+/// Whether this Node invocation should route through the staged `letta-msix`
+/// install helper (npm lifecycle scripts re-execute `node` via cmd.exe, and
+/// in packaged installs the WindowsApps ACL denies identity-less
+/// grandchildren — the helper probes that and falls back to a verified
+/// private node copy).
+///
+/// Gated on the helper file being STAGED NEXT TO node.exe — the property
+/// that actually defines a packaged, helper-equipped tree — rather than on
+/// a path-segment name: a dev folder that happens to contain a `WindowsApps`
+/// segment must not route to a missing helper, and an unpackaged
+/// `-Register` layout without the helper must not route to a missing file
+/// either. Release staging always stages the helper (it is in the stage
+/// script's required-artifact list), so every release tree routes in.
+bool lettaMsixHelperAvailable(String nodeExe) =>
+    Platform.isWindows &&
+    File(p.join(p.dirname(nodeExe), 'letta-msix.cjs')).existsSync();
+
 /// Runs [nodeExe] with [npmCli] and the given npm arguments — the single
 /// spawn shape every npm invocation goes through (no `npm.cmd` shim, no
 /// shell, independent args).
@@ -323,7 +340,14 @@ Future<Process> startNpm({
 }) {
   return Process.start(
     nodeExe,
-    [npmCli, ...npmArgs],
+    [
+      if (lettaMsixHelperAvailable(nodeExe)) ...[
+        p.join(p.dirname(nodeExe), 'letta-msix.cjs'),
+        'npm',
+      ] else
+        npmCli,
+      ...npmArgs,
+    ],
     workingDirectory: workingDirectory,
     environment: environment,
     includeParentEnvironment: false,

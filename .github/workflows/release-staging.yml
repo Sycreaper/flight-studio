@@ -91,6 +91,11 @@ jobs:
       - name: Build the Flutter release runner
         run: flutter build windows --release
 
+      # The staged install helper gates every packaged npm invocation and the
+      # generation smoke verify — a broken helper must never reach a stage.
+      - name: Install-helper tests (Windows)
+        run: node --test scripts/letta-msix.test.cjs
+
       - name: Assemble the staging tree
         shell: pwsh
         run: |
