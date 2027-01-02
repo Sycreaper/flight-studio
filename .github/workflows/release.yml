@@ -174,15 +174,19 @@ jobs:
           $msixVersion = '${{ steps.pack.outputs.MSIX_VERSION }}'
           $msix = "build/release-assets/FlightStudio-$msixVersion-win-x64.msix"
           $hash = (Get-FileHash $msix -Algorithm SHA256).Hash.ToLower()
+          # The release-specific section (what this preview actually changed)
+          # comes from the TAG ANNOTATION BODY — the maintainer writes it with
+          # the tag (`git tag -a v... -m "<headline>" -m "<body>"`). Never
+          # hardcode per-release content here: a stale template paragraph
+          # would lie about every future release.
+          $tagBody = git tag -l --format='%(contents:body)' $tag
+          $tagBody = if ($tagBody) { $tagBody.Trim() + "`n`n" } else { '' }
           $notes = "Flight Studio $tag — Early Access preview (Windows x64).`n`n" +
+            $tagBody +
             "Self-contained build: bundled Node.js runtime, gateway and stdio MCP server; " +
             "the Letta runtime installs in one click from Settings -> AI.`n`n" +
             "In this build: chat copilot (BYOK), airport briefings, charts & weather, " +
             "navdata import, live X-Plane 12 telemetry and approval-gated simulator control.`n`n" +
-            "Fixed in this preview: the Letta install on packaged (MSIX) builds — npm's " +
-            "lifecycle scripts could not re-execute the bundled Node inside WindowsApps " +
-            "(access denied); installs now probe that and fall back to a verified private " +
-            "copy automatically.`n`n" +
             "Install instructions: README -> ""Install the app (Early Access preview)"".`n`n" +
             "MSIX SHA256: $hash"
           gh release create "$tag" `
